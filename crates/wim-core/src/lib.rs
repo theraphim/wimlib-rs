@@ -14,7 +14,7 @@ pub mod xml;
 use std::path::Path;
 use std::sync::Arc;
 
-use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use sha1::{Digest, Sha1};
 
 pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, SolidResource};
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};
@@ -107,12 +107,11 @@ impl WimArchive {
         let blob = &self.blob_table.non_solid_blobs[blob_idx];
         let raw = read_resource_to_vec(self.source(), &blob.spec)?;
 
-        let actual_digest = digest(&SHA1_FOR_LEGACY_USE_ONLY, &raw);
-        if actual_digest.as_ref() != blob.hash {
-            let actual: [u8; 20] = actual_digest.as_ref().try_into().unwrap();
+        let actual_digest: [u8; 20] = Sha1::digest(&raw).into();
+        if actual_digest != blob.hash {
             return Err(WimError::HashMismatch {
                 expected: blob.hash,
-                actual,
+                actual: actual_digest,
                 context: format!("metadata resource for image {image_index}"),
             });
         }

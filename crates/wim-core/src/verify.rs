@@ -2,7 +2,7 @@ use std::ops::AddAssign;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ring::digest::{Context as Sha1Context, SHA1_FOR_LEGACY_USE_ONLY};
+use sha1::{Digest, Sha1};
 
 use crate::WimArchive;
 use crate::blob_table::{NonSolidBlobEntry, SolidBlobEntry, SolidResource};
@@ -127,16 +127,13 @@ fn verify_one_non_solid(
 ) -> Result<()> {
     let (data, rm) = read_non_solid_resource_with(source, &blob.spec, dec)?;
     let th = Instant::now();
-    let mut ctx = Sha1Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-    ctx.update(&data);
-    let digest = ctx.finish();
+    let digest: [u8; 20] = Sha1::digest(&data).into();
     stats.hash_time += th.elapsed();
 
-    if digest.as_ref() != blob.hash {
-        let actual: [u8; 20] = digest.as_ref().try_into().unwrap();
+    if digest != blob.hash {
         return Err(WimError::HashMismatch {
             expected: blob.hash,
-            actual,
+            actual: digest,
             context: format!(
                 "{} blob at offset 0x{:x} ({} bytes)",
                 if blob.is_metadata { "metadata" } else { "non-solid" },
@@ -163,7 +160,7 @@ fn verify_one_non_solid(
 struct ActiveBlob<'a> {
     entry: &'a SolidBlobEntry,
     end: u64,
-    ctx: Sha1Context,
+    ctx: Sha1,
 }
 
 fn verify_solid_resource(
@@ -191,7 +188,7 @@ fn verify_solid_resource(
             active.push(ActiveBlob {
                 entry,
                 end: entry.offset_in_res + entry.size,
-                ctx: Sha1Context::new(&SHA1_FOR_LEGACY_USE_ONLY),
+                ctx: Sha1::new(),
             });
         }
 
@@ -208,12 +205,11 @@ fn verify_solid_resource(
 
             if ab.end <= chunk_end {
                 let finished = active.swap_remove(i);
-                let digest = finished.ctx.finish();
-                if digest.as_ref() != finished.entry.hash {
-                    let actual: [u8; 20] = digest.as_ref().try_into().unwrap();
+                let digest: [u8; 20] = finished.ctx.finalize().into();
+                if digest != finished.entry.hash {
                     return Err(WimError::HashMismatch {
                         expected: finished.entry.hash,
-                        actual,
+                        actual: digest,
                         context: format!(
                             "solid resource #{} blob at logical offset 0x{:x} ({} bytes)",
                             res.id, finished.entry.offset_in_res, finished.entry.size
