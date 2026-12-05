@@ -30,6 +30,21 @@ pub enum WimError {
     #[error("invalid chunk metadata: {0}")]
     InvalidChunk(&'static str),
 
+    #[error("invalid security table: {0}")]
+    InvalidSecurityTable(&'static str),
+
+    #[error("invalid image metadata: {0}")]
+    InvalidMetadata(&'static str),
+
+    #[error("invalid XML metadata: {0}")]
+    InvalidXml(String),
+
+    #[error("encrypted ESD archives are unsupported")]
+    EncryptedEsd,
+
+    #[error("image {0} not found in archive")]
+    ImageNotFound(u32),
+
     #[error("decompression error: {0}")]
     Decompression(String),
 

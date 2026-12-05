@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::codec::CompressionType;
 use crate::error::{Result, WimError};
@@ -11,6 +11,13 @@ use crate::source::ReadAt;
 
 pub const BLOB_DESCRIPTOR_DISK_SIZE: usize = 50;
 pub const ALT_CHUNK_TABLE_HEADER_SIZE: usize = 16;
+
+/// O(1) lookup handle pointing to a deduplicated data blob inside `BlobTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobRef {
+    NonSolid(usize),
+    Solid { resource_id: usize, blob_idx: usize },
+}
 
 /// A solid compressed resource container (`alt_chunk_table_header_disk` + WIM span).
 #[derive(Debug, Clone)]
@@ -43,17 +50,37 @@ pub struct NonSolidBlobEntry {
 pub struct BlobTable {
     pub solid_resources: Vec<SolidResource>,
     pub non_solid_blobs: Vec<NonSolidBlobEntry>,
+    pub metadata_blob_indices: Vec<usize>,
+    pub hash_index: HashMap<[u8; 20], BlobRef>,
     pub total_blob_entries_on_disk: usize,
     pub duplicate_blobs_skipped: usize,
 }
 
 impl BlobTable {
+    /// Looks up a non-metadata blob by SHA-1 digest.
+    pub fn lookup_by_hash(&self, hash: &[u8; 20]) -> Option<BlobRef> {
+        self.hash_index.get(hash).copied()
+    }
+
+    /// Returns the uncompressed size of a non-metadata blob given its SHA-1 digest.
+    pub fn blob_uncompressed_size(&self, hash: &[u8; 20]) -> Option<u64> {
+        match self.lookup_by_hash(hash)? {
+            BlobRef::NonSolid(idx) => Some(self.non_solid_blobs[idx].spec.uncompressed_size),
+            BlobRef::Solid {
+                resource_id,
+                blob_idx,
+            } => Some(self.solid_resources[resource_id].blobs[blob_idx].size),
+        }
+    }
+
     /// Reads and parses the archive's blob table from `source` according to `hdr`.
     pub fn read_from(source: &dyn ReadAt, hdr: &WimHeader) -> Result<Self> {
         if hdr.blob_table_reshdr.is_zero() || hdr.blob_table_reshdr.uncompressed_size == 0 {
             return Ok(Self {
                 solid_resources: Vec::new(),
                 non_solid_blobs: Vec::new(),
+                metadata_blob_indices: Vec::new(),
+                hash_index: HashMap::new(),
                 total_blob_entries_on_disk: 0,
                 duplicate_blobs_skipped: 0,
             });
@@ -79,9 +106,9 @@ impl BlobTable {
 
         let mut solid_resources: Vec<SolidResource> = Vec::new();
         let mut non_solid_blobs: Vec<NonSolidBlobEntry> = Vec::new();
+        let mut metadata_blob_indices: Vec<usize> = Vec::new();
         let mut seen_hashes: HashSet<[u8; 20]> = HashSet::with_capacity(num_entries);
         let mut duplicate_blobs_skipped = 0usize;
-        let mut metadata_count = 0u32;
 
         let mut i = 0usize;
         while i < num_entries {
@@ -200,10 +227,9 @@ impl BlobTable {
                         "metadata resource has refcnt != 1",
                     ));
                 }
-                if hdr.part_number != 1 || metadata_count >= hdr.image_count {
+                if hdr.part_number != 1 || metadata_blob_indices.len() >= hdr.image_count as usize {
                     continue;
                 }
-                metadata_count += 1;
             } else if !seen_hashes.insert(hash) {
                 duplicate_blobs_skipped += 1;
                 continue;
@@ -215,23 +241,47 @@ impl BlobTable {
                 hdr.chunk_size,
                 hdr.is_pipable,
             )?;
+            let idx = non_solid_blobs.len();
             non_solid_blobs.push(NonSolidBlobEntry {
                 spec,
                 hash,
                 refcnt,
                 is_metadata,
             });
+            if is_metadata {
+                metadata_blob_indices.push(idx);
+            }
         }
 
-        // Drop empty solid resource placeholders (if any had no referenced blobs) and sort blobs
-        // within each solid resource by `offset_in_res` for single-pass sequential streaming.
+        // Sort blobs within each solid resource by `offset_in_res` before building `hash_index`
+        // so `Solid { resource_id, blob_idx }` indices remain exact.
         for res in &mut solid_resources {
             res.blobs.sort_unstable_by_key(|b| (b.offset_in_res, b.size));
+        }
+
+        let mut hash_index = HashMap::with_capacity(seen_hashes.len());
+        for (idx, b) in non_solid_blobs.iter().enumerate() {
+            if !b.is_metadata {
+                hash_index.insert(b.hash, BlobRef::NonSolid(idx));
+            }
+        }
+        for res in &solid_resources {
+            for (blob_idx, b) in res.blobs.iter().enumerate() {
+                hash_index.insert(
+                    b.hash,
+                    BlobRef::Solid {
+                        resource_id: res.id,
+                        blob_idx,
+                    },
+                );
+            }
         }
 
         Ok(Self {
             solid_resources,
             non_solid_blobs,
+            metadata_blob_indices,
+            hash_index,
             total_blob_entries_on_disk: num_entries,
             duplicate_blobs_skipped,
         })
