@@ -1,0 +1,53 @@
+use std::fmt;
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, WimError>;
+
+/// Errors produced when opening, parsing, decompressing, or verifying a WIM/ESD archive.
+#[derive(Debug, Error)]
+pub enum WimError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("unexpected end of file while reading WIM archive")]
+    UnexpectedEof,
+
+    #[error("invalid WIM magic bytes")]
+    InvalidMagic,
+
+    #[error("invalid WIM header: {0}")]
+    InvalidHeader(&'static str),
+
+    #[error("unsupported WIM version: 0x{0:08x}")]
+    UnsupportedVersion(u32),
+
+    #[error("invalid resource descriptor: {0}")]
+    InvalidResource(&'static str),
+
+    #[error("invalid blob table: {0}")]
+    InvalidBlobTable(&'static str),
+
+    #[error("invalid chunk metadata: {0}")]
+    InvalidChunk(&'static str),
+
+    #[error("decompression error: {0}")]
+    Decompression(String),
+
+    #[error("SHA-1 mismatch ({context}): expected {expected}, got {actual}", expected = HexDigest(*.expected), actual = HexDigest(*.actual))]
+    HashMismatch {
+        expected: [u8; 20],
+        actual: [u8; 20],
+        context: String,
+    },
+}
+
+struct HexDigest([u8; 20]);
+
+impl fmt::Display for HexDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
