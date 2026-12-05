@@ -156,7 +156,7 @@ fn reparse_header_reconstruction_and_links() {
 
 #[test]
 fn xml_parse_and_encrypted_esd_rejection() {
-    let xml_str = "\u{FEFF}<WIM><TOTALBYTES>1234</TOTALBYTES><IMAGE INDEX=\"1\"><NAME>Windows 11</NAME><DIRCOUNT>10</DIRCOUNT><FILECOUNT>20</FILECOUNT><CREATIONTIME><HIGHPART>0x01DB0000</HIGHPART><LOWPART>0x12345678</LOWPART></CREATIONTIME><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26300</BUILD><SPBUILD>9725</SPBUILD><SPLEVEL>0</SPLEVEL></VERSION><LANGUAGES><LANGUAGE>en-US</LANGUAGE><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE></WIM>";
+    let xml_str = "\u{FEFF}<WIM><TOTALBYTES>1234</TOTALBYTES><IMAGE INDEX=\"1\"><NAME>Windows 11</NAME><DIRCOUNT>10</DIRCOUNT><FILECOUNT>20</FILECOUNT><CREATIONTIME><HIGHPART>0x01DB0000</HIGHPART><LOWPART>0x12345678</LOWPART></CREATIONTIME><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26300</BUILD><SPBUILD>9725</SPBUILD><SPLEVEL>0</SPLEVEL><BRANCH>ge_release</BRANCH></VERSION><LANGUAGES><LANGUAGE>en-US</LANGUAGE><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE></WIM>";
     let utf16: Vec<u8> = xml_str.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let parsed = WimXml::parse_utf16le(&utf16).unwrap();
     assert_eq!(parsed.total_bytes, Some(1234));
@@ -165,7 +165,9 @@ fn xml_parse_and_encrypted_esd_rejection() {
     assert_eq!(parsed.images[0].creation_time, Some(0x01DB_0000_1234_5678));
     let win = parsed.images[0].windows.as_ref().unwrap();
     assert_eq!(win.arch, Some(9));
-    assert_eq!(win.version.as_ref().unwrap().build, 26300);
+    let ver = win.version.as_ref().unwrap();
+    assert_eq!(ver.build, 26300);
+    assert_eq!(ver.branch.as_deref(), Some("ge_release"));
 
     let enc = "<WIM><ESD><ENCRYPTED/></ESD></WIM>";
     assert!(matches!(WimXml::parse_str(enc), Err(WimError::EncryptedEsd)));

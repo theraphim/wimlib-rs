@@ -29,6 +29,7 @@ pub struct WindowsVersion {
     pub build: u64,
     pub sp_build: u64,
     pub sp_level: u64,
+    pub branch: Option<String>,
 }
 
 /// Parsed `<WINDOWS>` metadata block for an image.
@@ -282,13 +283,13 @@ impl WimXml {
                         }
                     } else if stack.len() == 5 && parent == Some("VERSION") {
                         if let Some(ver) = cur_version.as_mut() {
-                            let n = parse_dec_u64(val)?.unwrap_or(0);
                             match tag.as_str() {
-                                "MAJOR" => ver.major = n,
-                                "MINOR" => ver.minor = n,
-                                "BUILD" => ver.build = n,
-                                "SPBUILD" => ver.sp_build = n,
-                                "SPLEVEL" => ver.sp_level = n,
+                                "MAJOR" => ver.major = parse_dec_u64(val)?.unwrap_or(0),
+                                "MINOR" => ver.minor = parse_dec_u64(val)?.unwrap_or(0),
+                                "BUILD" => ver.build = parse_dec_u64(val)?.unwrap_or(0),
+                                "SPBUILD" => ver.sp_build = parse_dec_u64(val)?.unwrap_or(0),
+                                "SPLEVEL" => ver.sp_level = parse_dec_u64(val)?.unwrap_or(0),
+                                "BRANCH" => ver.branch = non_empty(val),
                                 _ => {}
                             }
                         }
