@@ -1,0 +1,10 @@
+[package]
+name = "wim-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+ms-compress.workspace = true
+ring.workspace = true
+thiserror.workspace = true

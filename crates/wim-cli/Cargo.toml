@@ -1,0 +1,13 @@
+[package]
+name = "wim-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "wimrs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+wim-core = { path = "../wim-core" }
