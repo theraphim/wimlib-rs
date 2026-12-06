@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use tokio_util::sync::CancellationToken;
 use wim_core::metadata::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
@@ -18,9 +20,9 @@ use wim_core::reparse::{
     IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF,
 };
 use wim_core::{
-    ApplyOptions, ApplyPhase, ApplyProgress, HttpRangeOptions, HttpRangeSource, Inode,
-    ProgressAction, ProgressCallback, StreamEntry, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID,
-    WimArchive, WindowsArch, apply_image, verify_archive,
+    ApplyOptions, ApplyPhase, ApplyProgress, AsyncApplyOptions, AsyncHttpRangeOptions,
+    AsyncHttpRangeSource, AsyncReadAt, AsyncWimArchive, Inode, StreamEntry, WIM_VERSION_DEFAULT,
+    WIM_VERSION_SOLID, WindowsArch, apply_image_async,
 };
 
 #[derive(Args, Clone, Debug)]
@@ -33,6 +35,12 @@ struct SourceArgs {
     /// Skip TLS certificate verification for https:// URLs
     #[arg(long)]
     insecure: bool,
+    /// Use HTTP/2 prior knowledge (h2c / h2-only) for HTTP(S) URLs
+    #[arg(long)]
+    http2_prior_knowledge: bool,
+    /// Concurrent solid chunk prefetches for HTTP(S) URLs
+    #[arg(long, default_value_t = 4)]
+    prefetch: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -126,17 +134,18 @@ enum Command {
     },
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Info { src } => cmd_info(&src),
-        Command::Verify { src, threads } => cmd_verify(&src, threads),
+        Command::Info { src } => cmd_info(&src).await,
+        Command::Verify { src, threads } => cmd_verify(&src, threads).await,
         Command::Dir {
             src,
             image,
             detailed,
             stats,
-        } => cmd_dir(&src, &image, detailed, stats),
+        } => cmd_dir(&src, &image, detailed, stats).await,
         Command::Apply {
             src,
             image,
@@ -154,53 +163,33 @@ fn main() -> Result<()> {
             no_timestamps,
             progress,
         } => {
-            let effective_mode = match progress {
-                ProgressMode::Auto => {
-                    if std::io::stderr().is_terminal() {
-                        ProgressMode::Bar
-                    } else {
-                        ProgressMode::None
-                    }
-                }
-                other => other,
-            };
-            let t_prog = Instant::now();
-            let progress_cb = make_cli_progress_callback(effective_mode, t_prog);
-            let res = cmd_apply(
-                &src,
-                &image,
-                &target_dir,
-                ApplyOptions {
-                    threads,
-                    verify_hashes: !no_verify,
-                    rpfix: if rpfix {
-                        Some(true)
-                    } else if norpfix {
-                        Some(false)
-                    } else {
-                        None
-                    },
-                    no_acls,
-                    strict_acls,
-                    strict_symlinks,
-                    strict_short_names,
-                    strict_timestamps,
-                    unix_data,
-                    preserve_timestamps: !no_timestamps,
-                    max_solid_in_flight: None,
-                    progress: progress_cb,
-                    progress_interval: Duration::from_millis(100),
+            let apply_opts = ApplyOptions {
+                threads,
+                verify_hashes: !no_verify,
+                rpfix: if rpfix {
+                    Some(true)
+                } else if norpfix {
+                    Some(false)
+                } else {
+                    None
                 },
-            );
-            if effective_mode == ProgressMode::Bar {
-                let _ = writeln!(std::io::stderr());
-            }
-            res
+                no_acls,
+                strict_acls,
+                strict_symlinks,
+                strict_short_names,
+                strict_timestamps,
+                unix_data,
+                preserve_timestamps: !no_timestamps,
+                max_solid_in_flight: None,
+                progress: None,
+                progress_interval: Duration::from_millis(100),
+            };
+            cmd_apply(&src, &image, &target_dir, apply_opts, progress).await
         }
     }
 }
 
-fn open_archive(src: &SourceArgs) -> Result<(WimArchive, Option<Arc<HttpRangeSource>>)> {
+async fn open_archive(src: &SourceArgs) -> Result<(AsyncWimArchive, Option<Arc<AsyncHttpRangeSource>>)> {
     if src.source.starts_with("http://") || src.source.starts_with("https://") {
         let mut parsed_headers = Vec::with_capacity(src.headers.len());
         for raw in &src.headers {
@@ -209,22 +198,24 @@ fn open_archive(src: &SourceArgs) -> Result<(WimArchive, Option<Arc<HttpRangeSou
             };
             parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
         }
-        let opts = HttpRangeOptions {
+        let opts = AsyncHttpRangeOptions {
             headers: parsed_headers,
             insecure_skip_verify: src.insecure,
+            http2_prior_knowledge: src.http2_prior_knowledge,
+            prefetch_concurrency: src.prefetch.max(1),
             ..Default::default()
         };
-        let http = Arc::new(HttpRangeSource::open_with(&src.source, opts)?);
-        let archive = WimArchive::open(Arc::clone(&http) as Arc<dyn wim_core::ReadAt>)?;
+        let http = Arc::new(AsyncHttpRangeSource::open_with(&src.source, opts).await?);
+        let archive = AsyncWimArchive::open(Arc::clone(&http) as Arc<dyn AsyncReadAt>).await?;
         Ok((archive, Some(http)))
     } else {
-        Ok((WimArchive::open_file(&src.source)?, None))
+        Ok((AsyncWimArchive::open_file(&src.source).await?, None))
     }
 }
 
-fn cmd_info(src: &SourceArgs) -> Result<()> {
-    let (archive, _http) = open_archive(src)?;
-    let xml = archive.read_xml()?;
+async fn cmd_info(src: &SourceArgs) -> Result<()> {
+    let (archive, _http) = open_archive(src).await?;
+    let xml = archive.read_xml().await?;
     let hdr = &archive.header;
     let bt = &archive.blob_table;
 
@@ -355,7 +346,7 @@ fn cmd_info(src: &SourceArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(src: &SourceArgs, threads: usize) -> Result<()> {
+async fn cmd_verify(src: &SourceArgs, threads: usize) -> Result<()> {
     let eff_threads = if threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -365,10 +356,10 @@ fn cmd_verify(src: &SourceArgs, threads: usize) -> Result<()> {
     };
 
     let t_open = Instant::now();
-    let (archive, http) = open_archive(src)?;
+    let (archive, http) = open_archive(src).await?;
     let open_time = t_open.elapsed();
 
-    let stats = verify_archive(&archive, eff_threads)?;
+    let stats = archive.verify(eff_threads).await?;
 
     let wall_s = stats.wall_time.as_secs_f64();
     let umib = mib(stats.uncompressed_bytes_verified);
@@ -400,25 +391,17 @@ fn cmd_verify(src: &SourceArgs, threads: usize) -> Result<()> {
         "Throughput: {u_rate:.1} MiB/s uncompressed, {c_rate:.1} MiB/s compressed"
     );
     if let Some(http) = http {
-        let hs = http.stats();
-        println!(
-            "HTTP: requests={}, fetched={:.2} MiB, cache_hits={}, cache_misses={}, retries={}",
-            hs.http_requests,
-            mib(hs.http_bytes_fetched),
-            hs.cache_hits,
-            hs.cache_misses,
-            hs.retries
-        );
+        print_http_stats(&http);
     }
 
     Ok(())
 }
 
-fn cmd_dir(src: &SourceArgs, image_spec: &str, detailed: bool, stats: bool) -> Result<()> {
+async fn cmd_dir(src: &SourceArgs, image_spec: &str, detailed: bool, stats: bool) -> Result<()> {
     let t0 = Instant::now();
-    let (archive, _http) = open_archive(src)?;
-    let image_idx = archive.resolve_image_index(image_spec)?;
-    let meta = archive.read_image_metadata(image_idx)?;
+    let (archive, _http) = open_archive(src).await?;
+    let image_idx = archive.resolve_image_index(image_spec).await?;
+    let meta = archive.read_image_metadata(image_idx).await?;
     let parse_elapsed = t0.elapsed();
 
     if stats {
@@ -440,7 +423,7 @@ fn cmd_dir(src: &SourceArgs, image_spec: &str, detailed: bool, stats: bool) -> R
 }
 
 fn print_dir_stats(
-    archive: &WimArchive,
+    archive: &AsyncWimArchive,
     meta: &wim_core::ImageMetadata,
     image_idx: u32,
     parse_elapsed: std::time::Duration,
@@ -564,7 +547,7 @@ fn print_dir_stats(
 
 fn write_detailed_dentry(
     out: &mut dyn Write,
-    archive: &WimArchive,
+    archive: &AsyncWimArchive,
     meta: &wim_core::ImageMetadata,
     full_path: &str,
     short_name: &[u16],
@@ -656,7 +639,7 @@ fn write_detailed_dentry(
 
 fn write_stream_details(
     out: &mut dyn Write,
-    archive: &WimArchive,
+    archive: &AsyncWimArchive,
     stream: &StreamEntry,
 ) -> std::io::Result<()> {
     write!(out, "Hash              = 0x")?;
@@ -791,68 +774,199 @@ fn progress_percent(p: &ApplyProgress) -> f64 {
     }
 }
 
-fn make_cli_progress_callback(mode: ProgressMode, start: Instant) -> Option<ProgressCallback> {
-    match mode {
-        ProgressMode::None | ProgressMode::Auto => None,
-        ProgressMode::Bar => Some(Arc::new(move |p: &ApplyProgress| {
-            let pct = progress_percent(p);
-            let elapsed = start.elapsed().as_secs_f64();
-            let rate = if elapsed > 0.0 {
-                mib(p.bytes_written) / elapsed
-            } else {
-                0.0
-            };
-            let mut err = std::io::stderr().lock();
-            let _ = write!(
-                err,
-                "\r\x1b[2K[{}] {:5.1}%  {:.1}/{:.1} MiB  files={}/{}  {:.1} MiB/s",
-                p.phase.as_str(),
-                pct,
-                mib(p.bytes_written),
-                mib(p.bytes_total),
-                p.files_extracted,
-                p.files_total,
-                rate
-            );
-            let _ = err.flush();
-            ProgressAction::Continue
-        })),
-        ProgressMode::Json => Some(Arc::new(move |p: &ApplyProgress| {
-            let pct = progress_percent(p);
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let rate = if elapsed_ms > 0 {
-                mib(p.bytes_written) / (elapsed_ms as f64 / 1000.0)
-            } else {
-                0.0
-            };
-            let mut err = std::io::stderr().lock();
-            let _ = writeln!(
-                err,
-                "{{\"phase\":\"{}\",\"percent\":{:.2},\"dirs_created\":{},\"dirs_total\":{},\"files_extracted\":{},\"files_total\":{},\"bytes_written\":{},\"bytes_total\":{},\"unique_bytes_read\":{},\"unique_bytes_total\":{},\"elapsed_ms\":{},\"mib_per_sec\":{:.2}}}",
-                p.phase.as_str(),
-                pct,
-                p.dirs_created,
-                p.dirs_total,
-                p.files_extracted,
-                p.files_total,
-                p.bytes_written,
-                p.bytes_total,
-                p.unique_bytes_read,
-                p.unique_bytes_total,
-                elapsed_ms,
-                rate
-            );
-            ProgressAction::Continue
-        })),
+fn print_http_stats(http: &AsyncHttpRangeSource) {
+    let hs = http.stats();
+    println!(
+        "HTTP: requests={}, http2={}, fetched={:.2} MiB, cache_hits={}, cache_misses={}, retries={}",
+        hs.http_requests,
+        http.http2_responses(),
+        mib(hs.http_bytes_fetched),
+        hs.cache_hits,
+        hs.cache_misses,
+        hs.retries
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarMode {
+    Spinner,
+    TreeBar,
+    BytesBar,
+    FilesBar,
+}
+
+fn make_style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template)
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .tick_chars("-\\|/")
+        .progress_chars("=>-")
+}
+
+fn spinner_style() -> ProgressStyle {
+    make_style("{spinner:.cyan} [{elapsed_precise}] {msg}")
+}
+
+fn switch_to_spinner(
+    pb: &ProgressBar,
+    last_mode: &mut Option<BarMode>,
+    last_phase: Option<ApplyPhase>,
+    phase: ApplyPhase,
+    msg: &'static str,
+) {
+    if *last_mode != Some(BarMode::Spinner) {
+        // Set spinner template before clearing length so intermediate draws stay well-formed.
+        pb.set_style(spinner_style());
+        pb.set_message(msg);
+        pb.unset_length();
+        *last_mode = Some(BarMode::Spinner);
+    } else if last_phase != Some(phase) {
+        pb.set_message(msg);
     }
 }
 
-fn cmd_apply(
+fn switch_to_bar(
+    pb: &ProgressBar,
+    last_mode: &mut Option<BarMode>,
+    mode: BarMode,
+    bar_style: ProgressStyle,
+    len: u64,
+    pos: u64,
+    msg: impl Into<std::borrow::Cow<'static, str>>,
+) {
+    // Transition via spinner template so length/position/message never draw mismatched units.
+    pb.set_style(spinner_style());
+    pb.set_message(msg);
+    pb.set_position(pos);
+    pb.set_style(bar_style);
+    pb.reset_eta();
+    pb.set_length(len);
+    *last_mode = Some(mode);
+}
+
+fn update_progress_bar(
+    pb: &ProgressBar,
+    last_phase: &mut Option<ApplyPhase>,
+    last_mode: &mut Option<BarMode>,
+    p: &ApplyProgress,
+) {
+    let prev_phase = *last_phase;
+    match p.phase {
+        ApplyPhase::ReadingMetadata => {
+            switch_to_spinner(pb, last_mode, prev_phase, p.phase, "reading metadata");
+        }
+        ApplyPhase::Planning => {
+            switch_to_spinner(pb, last_mode, prev_phase, p.phase, "planning extraction");
+        }
+        ApplyPhase::CreatingTree => {
+            if p.dirs_total > 0 {
+                if *last_mode != Some(BarMode::TreeBar) {
+                    switch_to_bar(
+                        pb,
+                        last_mode,
+                        BarMode::TreeBar,
+                        make_style(
+                            "{spinner:.cyan} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+                        ),
+                        p.dirs_total,
+                        p.dirs_created,
+                        "creating tree",
+                    );
+                } else {
+                    pb.set_position(p.dirs_created);
+                    if prev_phase != Some(ApplyPhase::CreatingTree) {
+                        pb.set_message("creating tree");
+                    }
+                }
+            } else {
+                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "creating tree");
+            }
+        }
+        ApplyPhase::ExtractingData => {
+            if p.bytes_total > 0 {
+                let msg = format!("files {}/{}", p.files_extracted, p.files_total);
+                if *last_mode != Some(BarMode::BytesBar) {
+                    switch_to_bar(
+                        pb,
+                        last_mode,
+                        BarMode::BytesBar,
+                        make_style(
+                            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({binary_bytes_per_sec}, ETA {eta}) {msg}",
+                        ),
+                        p.bytes_total,
+                        p.bytes_written,
+                        msg,
+                    );
+                } else {
+                    pb.set_position(p.bytes_written);
+                    pb.set_message(msg);
+                }
+            } else if p.files_total > 0 {
+                if *last_mode != Some(BarMode::FilesBar) {
+                    switch_to_bar(
+                        pb,
+                        last_mode,
+                        BarMode::FilesBar,
+                        make_style(
+                            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+                        ),
+                        p.files_total,
+                        p.files_extracted,
+                        "extracting",
+                    );
+                } else {
+                    pb.set_position(p.files_extracted);
+                    if prev_phase != Some(ApplyPhase::ExtractingData) {
+                        pb.set_message("extracting");
+                    }
+                }
+            } else {
+                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "extracting");
+            }
+        }
+        ApplyPhase::ApplyingMetadata => {
+            switch_to_spinner(pb, last_mode, prev_phase, p.phase, "applying metadata");
+        }
+        ApplyPhase::Done => {}
+    }
+    *last_phase = Some(p.phase);
+}
+
+fn write_json_progress(p: &ApplyProgress, start: Instant) {
+    let pct = progress_percent(p);
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let rate = if elapsed_ms > 0 {
+        mib(p.bytes_written) / (elapsed_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(
+        err,
+        "{{\"phase\":\"{}\",\"percent\":{:.2},\"dirs_created\":{},\"dirs_total\":{},\"files_extracted\":{},\"files_total\":{},\"bytes_written\":{},\"bytes_total\":{},\"unique_bytes_read\":{},\"unique_bytes_total\":{},\"elapsed_ms\":{},\"mib_per_sec\":{:.2}}}",
+        p.phase.as_str(),
+        pct,
+        p.dirs_created,
+        p.dirs_total,
+        p.files_extracted,
+        p.files_total,
+        p.bytes_written,
+        p.bytes_total,
+        p.unique_bytes_read,
+        p.unique_bytes_total,
+        elapsed_ms,
+        rate
+    );
+}
+
+async fn cmd_apply(
     src: &SourceArgs,
     image_spec: &str,
     target_dir: &std::path::Path,
     options: ApplyOptions,
+    progress: ProgressMode,
 ) -> Result<()> {
+    options.validate()?;
+    let verify_hashes = options.verify_hashes;
     let eff_threads = if options.threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -863,17 +977,90 @@ fn cmd_apply(
 
     let t_total = Instant::now();
     let t_open = Instant::now();
-    let (archive, http) = open_archive(src)?;
+    let (archive, http) = open_archive(src).await?;
     let open_time = t_open.elapsed();
-    let idx = archive.resolve_image_index(image_spec)?;
-    let xml = archive.read_xml().ok();
+    let idx = archive.resolve_image_index(image_spec).await?;
+    let xml = archive.read_xml().await.ok();
     let image_name = xml
         .as_ref()
         .and_then(|x| x.images.iter().find(|i| i.index == idx))
         .and_then(|i| i.name.as_deref())
         .unwrap_or("-");
 
-    let stats = apply_image(&archive, idx, target_dir, &options)?;
+    let effective_mode = match progress {
+        ProgressMode::Auto => {
+            if std::io::stderr().is_terminal() {
+                ProgressMode::Bar
+            } else {
+                ProgressMode::None
+            }
+        }
+        other => other,
+    };
+
+    let cancel = CancellationToken::new();
+    let cancel_clone = cancel.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_clone.cancel();
+        }
+    });
+
+    let mut async_opts = AsyncApplyOptions {
+        apply: options,
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+
+    let progress_task = match effective_mode {
+        ProgressMode::None | ProgressMode::Auto => None,
+        ProgressMode::Bar => {
+            let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(ApplyProgress::initial());
+            async_opts.progress_watch = Some(watch_tx);
+            Some(tokio::spawn(async move {
+                let pb = ProgressBar::new_spinner();
+                pb.set_draw_target(ProgressDrawTarget::stderr_with_hz(15));
+                pb.set_style(spinner_style());
+                pb.set_message("reading metadata");
+                pb.enable_steady_tick(Duration::from_millis(100));
+
+                let mut last_phase: Option<ApplyPhase> = None;
+                let mut last_mode = Some(BarMode::Spinner);
+
+                while watch_rx.changed().await.is_ok() {
+                    let p = watch_rx.borrow_and_update().clone();
+                    update_progress_bar(&pb, &mut last_phase, &mut last_mode, &p);
+                }
+
+                let final_phase = watch_rx.borrow().phase;
+                if last_phase == Some(ApplyPhase::Done) || final_phase == ApplyPhase::Done {
+                    pb.finish_and_clear();
+                } else {
+                    pb.abandon();
+                    if !pb.is_hidden() {
+                        eprintln!();
+                    }
+                }
+            }))
+        }
+        ProgressMode::Json => {
+            let (mpsc_tx, mut mpsc_rx) = tokio::sync::mpsc::channel::<ApplyProgress>(256);
+            async_opts.progress_tx = Some(mpsc_tx);
+            let t_prog = Instant::now();
+            Some(tokio::spawn(async move {
+                while let Some(p) = mpsc_rx.recv().await {
+                    write_json_progress(&p, t_prog);
+                }
+            }))
+        }
+    };
+
+    let res = apply_image_async(&archive, idx, target_dir, async_opts).await;
+    ctrl_c_task.abort();
+    if let Some(handle) = progress_task {
+        let _ = handle.await;
+    }
+    let stats = res?;
     let total_wall = t_total.elapsed();
     let apply_wall = stats.create_tree_time + stats.extract_time + stats.metadata_apply_time;
     let total_mib = mib(stats.uncompressed_bytes_written);
@@ -903,7 +1090,7 @@ fn cmd_apply(
         "Bytes: {:.2} MiB written ({:.2} MiB unique blobs), verify_hashes={}",
         total_mib,
         mib(stats.unique_blob_bytes),
-        options.verify_hashes
+        verify_hashes
     );
     println!(
         "Time: total={:.3}s (open={:.3}s, meta={:.3}s, plan={:.3}s, tree={:.3}s, extract={:.3}s, meta_apply={:.3}s)  Throughput: {:.1} MiB/s",
@@ -917,15 +1104,7 @@ fn cmd_apply(
         rate
     );
     if let Some(http) = http {
-        let hs = http.stats();
-        println!(
-            "HTTP: requests={}, fetched={:.2} MiB, cache_hits={}, cache_misses={}, retries={}",
-            hs.http_requests,
-            mib(hs.http_bytes_fetched),
-            hs.cache_hits,
-            hs.cache_misses,
-            hs.retries
-        );
+        print_http_stats(&http);
     }
 
     let w = &stats.warnings;
