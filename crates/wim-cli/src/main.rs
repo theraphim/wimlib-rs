@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use wim_core::metadata::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
@@ -18,9 +18,22 @@ use wim_core::reparse::{
     IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF,
 };
 use wim_core::{
-    ApplyOptions, ApplyPhase, ApplyProgress, Inode, ProgressAction, ProgressCallback, StreamEntry,
-    WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimArchive, WindowsArch, apply_image, verify_archive,
+    ApplyOptions, ApplyPhase, ApplyProgress, HttpRangeOptions, HttpRangeSource, Inode,
+    ProgressAction, ProgressCallback, StreamEntry, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID,
+    WimArchive, WindowsArch, apply_image, verify_archive,
 };
+
+#[derive(Args, Clone, Debug)]
+struct SourceArgs {
+    /// Local path or http:// / https:// URL to the .wim / .esd file
+    source: String,
+    /// Extra HTTP header (`Key: Value`, repeatable) when source is an HTTP(S) URL
+    #[arg(long = "header", value_name = "KEY:VALUE")]
+    headers: Vec<String>,
+    /// Skip TLS certificate verification for https:// URLs
+    #[arg(long)]
+    insecure: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ProgressMode {
@@ -41,21 +54,21 @@ struct Cli {
 enum Command {
     /// Display WIM/ESD header, XML image metadata, solid resources, and blob summary
     Info {
-        /// Path to the .wim / .esd file
-        file: PathBuf,
+        #[command(flatten)]
+        src: SourceArgs,
     },
     /// Decompress and SHA-1 verify every blob in the WIM/ESD file
     Verify {
-        /// Path to the .wim / .esd file
-        file: PathBuf,
+        #[command(flatten)]
+        src: SourceArgs,
         /// Worker threads (0 = all available logical CPUs)
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
     /// List directory entries or metadata statistics for an image in the WIM/ESD file
     Dir {
-        /// Path to the .wim / .esd file
-        file: PathBuf,
+        #[command(flatten)]
+        src: SourceArgs,
         /// 1-based image index or image name
         #[arg(default_value = "1")]
         image: String,
@@ -68,8 +81,8 @@ enum Command {
     },
     /// Extract an image from a WIM/ESD file to a target directory
     Apply {
-        /// Path to the .wim / .esd file
-        file: PathBuf,
+        #[command(flatten)]
+        src: SourceArgs,
         /// 1-based image index or image name
         image: String,
         /// Destination directory (created if absent)
@@ -116,16 +129,16 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Info { file } => cmd_info(&file),
-        Command::Verify { file, threads } => cmd_verify(&file, threads),
+        Command::Info { src } => cmd_info(&src),
+        Command::Verify { src, threads } => cmd_verify(&src, threads),
         Command::Dir {
-            file,
+            src,
             image,
             detailed,
             stats,
-        } => cmd_dir(&file, &image, detailed, stats),
+        } => cmd_dir(&src, &image, detailed, stats),
         Command::Apply {
-            file,
+            src,
             image,
             target_dir,
             threads,
@@ -154,7 +167,7 @@ fn main() -> Result<()> {
             let t_prog = Instant::now();
             let progress_cb = make_cli_progress_callback(effective_mode, t_prog);
             let res = cmd_apply(
-                &file,
+                &src,
                 &image,
                 &target_dir,
                 ApplyOptions {
@@ -187,8 +200,30 @@ fn main() -> Result<()> {
     }
 }
 
-fn cmd_info(file: &std::path::Path) -> Result<()> {
-    let archive = WimArchive::open_file(file)?;
+fn open_archive(src: &SourceArgs) -> Result<(WimArchive, Option<Arc<HttpRangeSource>>)> {
+    if src.source.starts_with("http://") || src.source.starts_with("https://") {
+        let mut parsed_headers = Vec::with_capacity(src.headers.len());
+        for raw in &src.headers {
+            let Some((k, v)) = raw.split_once(':') else {
+                anyhow::bail!("invalid --header \"{raw}\": expected KEY:VALUE");
+            };
+            parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+        let opts = HttpRangeOptions {
+            headers: parsed_headers,
+            insecure_skip_verify: src.insecure,
+            ..Default::default()
+        };
+        let http = Arc::new(HttpRangeSource::open_with(&src.source, opts)?);
+        let archive = WimArchive::open(Arc::clone(&http) as Arc<dyn wim_core::ReadAt>)?;
+        Ok((archive, Some(http)))
+    } else {
+        Ok((WimArchive::open_file(&src.source)?, None))
+    }
+}
+
+fn cmd_info(src: &SourceArgs) -> Result<()> {
+    let (archive, _http) = open_archive(src)?;
     let xml = archive.read_xml()?;
     let hdr = &archive.header;
     let bt = &archive.blob_table;
@@ -217,7 +252,7 @@ fn cmd_info(file: &std::path::Path) -> Result<()> {
         solid_usize += r.blobs.iter().map(|b| b.size).sum::<u64>();
     }
 
-    println!("File: {}", file.display());
+    println!("File: {}", src.source);
     println!(
         "Size: {} bytes ({:.2} MiB)",
         archive.source_len(),
@@ -320,7 +355,7 @@ fn cmd_info(file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(file: &std::path::Path, threads: usize) -> Result<()> {
+fn cmd_verify(src: &SourceArgs, threads: usize) -> Result<()> {
     let eff_threads = if threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -330,7 +365,7 @@ fn cmd_verify(file: &std::path::Path, threads: usize) -> Result<()> {
     };
 
     let t_open = Instant::now();
-    let archive = WimArchive::open_file(file)?;
+    let (archive, http) = open_archive(src)?;
     let open_time = t_open.elapsed();
 
     let stats = verify_archive(&archive, eff_threads)?;
@@ -341,7 +376,7 @@ fn cmd_verify(file: &std::path::Path, threads: usize) -> Result<()> {
     let u_rate = if wall_s > 0.0 { umib / wall_s } else { 0.0 };
     let c_rate = if wall_s > 0.0 { cmib / wall_s } else { 0.0 };
 
-    println!("Verified {} (threads={eff_threads})", file.display());
+    println!("Verified {} (threads={eff_threads})", src.source);
     println!(
         "Blobs: {} total ({} metadata, {} non-solid, {} solid)",
         stats.total_blobs, stats.metadata_blobs, stats.non_solid_blobs, stats.solid_blobs
@@ -364,13 +399,24 @@ fn cmd_verify(file: &std::path::Path, threads: usize) -> Result<()> {
     println!(
         "Throughput: {u_rate:.1} MiB/s uncompressed, {c_rate:.1} MiB/s compressed"
     );
+    if let Some(http) = http {
+        let hs = http.stats();
+        println!(
+            "HTTP: requests={}, fetched={:.2} MiB, cache_hits={}, cache_misses={}, retries={}",
+            hs.http_requests,
+            mib(hs.http_bytes_fetched),
+            hs.cache_hits,
+            hs.cache_misses,
+            hs.retries
+        );
+    }
 
     Ok(())
 }
 
-fn cmd_dir(file: &std::path::Path, image_spec: &str, detailed: bool, stats: bool) -> Result<()> {
+fn cmd_dir(src: &SourceArgs, image_spec: &str, detailed: bool, stats: bool) -> Result<()> {
     let t0 = Instant::now();
-    let archive = WimArchive::open_file(file)?;
+    let (archive, _http) = open_archive(src)?;
     let image_idx = archive.resolve_image_index(image_spec)?;
     let meta = archive.read_image_metadata(image_idx)?;
     let parse_elapsed = t0.elapsed();
@@ -802,7 +848,7 @@ fn make_cli_progress_callback(mode: ProgressMode, start: Instant) -> Option<Prog
 }
 
 fn cmd_apply(
-    file: &std::path::Path,
+    src: &SourceArgs,
     image_spec: &str,
     target_dir: &std::path::Path,
     options: ApplyOptions,
@@ -817,7 +863,7 @@ fn cmd_apply(
 
     let t_total = Instant::now();
     let t_open = Instant::now();
-    let archive = WimArchive::open_file(file)?;
+    let (archive, http) = open_archive(src)?;
     let open_time = t_open.elapsed();
     let idx = archive.resolve_image_index(image_spec)?;
     let xml = archive.read_xml().ok();
@@ -839,7 +885,7 @@ fn cmd_apply(
 
     println!(
         "Applied {} image #{} ({image_name}) -> {} (threads={eff_threads})",
-        file.display(),
+        src.source,
         stats.image_index,
         target_dir.display()
     );
@@ -870,6 +916,17 @@ fn cmd_apply(
         stats.metadata_apply_time.as_secs_f64(),
         rate
     );
+    if let Some(http) = http {
+        let hs = http.stats();
+        println!(
+            "HTTP: requests={}, fetched={:.2} MiB, cache_hits={}, cache_misses={}, retries={}",
+            hs.http_requests,
+            mib(hs.http_bytes_fetched),
+            hs.cache_hits,
+            hs.cache_misses,
+            hs.retries
+        );
+    }
 
     let w = &stats.warnings;
     let mut warn_parts = Vec::new();

@@ -3,6 +3,7 @@ pub mod blob_table;
 pub mod codec;
 pub mod error;
 pub mod header;
+pub mod http_source;
 pub mod metadata;
 pub mod reparse;
 pub mod resource;
@@ -25,6 +26,7 @@ pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, Soli
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};
 pub use error::{Result, WimError};
 pub use header::{ResourceHeader, WimHeader, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID};
+pub use http_source::{HttpRangeOptions, HttpRangeSource, HttpRangeStats};
 pub use metadata::{
     Dentry, ImageMetadata, Inode, StreamEntry, StreamType, filetime_to_unix_timespec,
     is_valid_dentry_component_unix, is_valid_dentry_component_windows,
@@ -52,6 +54,17 @@ impl WimArchive {
     /// Opens a WIM/ESD file from disk, parsing its header and blob table.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
         let source = Arc::new(FileSource::open(path)?);
+        Self::open(source)
+    }
+
+    /// Opens a remote WIM/ESD archive via HTTP/HTTPS `Range` requests using default options.
+    pub fn open_http(url: &str) -> Result<Self> {
+        Self::open_http_with(url, HttpRangeOptions::default())
+    }
+
+    /// Opens a remote WIM/ESD archive via HTTP/HTTPS `Range` requests with custom options.
+    pub fn open_http_with(url: &str, options: HttpRangeOptions) -> Result<Self> {
+        let source = Arc::new(HttpRangeSource::open_with(url, options)?);
         Self::open(source)
     }
 

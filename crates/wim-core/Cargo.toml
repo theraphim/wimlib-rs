@@ -3,12 +3,19 @@ name = "wim-core"
 edition.workspace = true
 version.workspace = true
 
+[features]
+default = ["https"]
+https = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
+
 [dependencies]
 crossbeam-channel.workspace = true
 ms-compress.workspace = true
 quick-xml.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 sha1.workspace = true
 thiserror.workspace = true
+webpki-roots = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

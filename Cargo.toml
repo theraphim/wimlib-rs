@@ -15,8 +15,11 @@ clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 ms-compress = { version = "0.2", default-features = false, features = ["std", "xpress", "lzx", "lzms"] }
 quick-xml = { version = "0.37", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 sha1 = "0.11"
 thiserror = "2"
+webpki-roots = "0.26"
 
 [profile.release]
 opt-level = 3

@@ -765,3 +765,170 @@ fn milestone6_apply_progress_and_cancellation() {
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn milestone7_http_range_source_info_verify_and_apply() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wim_core::{HttpRangeOptions, HttpRangeSource, ReadAt};
+
+    let wim_path = Path::new("/data/unsorted/sgu/tftpboot/Boot/boot.10.x86_64.default.wim");
+    let fallback = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims/longpaths.wim");
+    let src_path = if wim_path.exists() {
+        wim_path
+    } else if fallback.exists() {
+        fallback
+    } else {
+        return;
+    };
+
+    let data = Arc::new(std::fs::read(src_path).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let data_srv = Arc::clone(&data);
+
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let d = Arc::clone(&data_srv);
+            std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let mut range_hdr: Option<(u64, u64)> = None;
+                    let mut auth_ok = false;
+                    let mut want_close = false;
+
+                    loop {
+                        let mut hline = String::new();
+                        if reader.read_line(&mut hline).unwrap_or(0) == 0 {
+                            want_close = true;
+                            break;
+                        }
+                        let t = hline.trim_end_matches(['\r', '\n']);
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            let val = v.trim();
+                            if k.eq_ignore_ascii_case("authorization") && val == "Bearer test-token"
+                            {
+                                auth_ok = true;
+                            } else if k.eq_ignore_ascii_case("range") {
+                                if let Some(spec) = val.strip_prefix("bytes=") {
+                                    if let Some((a, b)) = spec.split_once('-') {
+                                        if let (Ok(s), Ok(e)) =
+                                            (a.parse::<u64>(), b.parse::<u64>())
+                                        {
+                                            range_hdr = Some((s, e));
+                                        }
+                                    }
+                                }
+                            } else if k.eq_ignore_ascii_case("connection")
+                                && val.eq_ignore_ascii_case("close")
+                            {
+                                want_close = true;
+                            }
+                        }
+                    }
+
+                    if path == "/redirect.wim" {
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 302 Found\r\nLocation: /protected.wim\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                        );
+                    } else if !auth_ok {
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        break;
+                    } else if method == "HEAD" {
+                        // Exercise HEAD 405 -> GET Range: bytes=0-0 fallback.
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                        );
+                    } else if method == "GET" {
+                        if let Some((start, end_req)) = range_hdr {
+                            let total = d.len() as u64;
+                            let end = end_req.min(total.saturating_sub(1));
+                            let slice = &d[start as usize..=end as usize];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"wim-v1\"\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                slice.len()
+                            );
+                            if writer.write_all(hdr.as_bytes()).is_err()
+                                || writer.write_all(slice).is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                d.len()
+                            );
+                            if writer.write_all(hdr.as_bytes()).is_err()
+                                || writer.write_all(&d).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = writer.flush();
+                    if want_close {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/redirect.wim");
+    let opts = HttpRangeOptions {
+        block_size: 2 * 1024 * 1024,
+        max_cached_blocks: 16,
+        direct_read_threshold: 4 * 1024 * 1024,
+        headers: vec![("Authorization".into(), "Bearer test-token".into())],
+        ..Default::default()
+    };
+    let http = Arc::new(HttpRangeSource::open_with(&url, opts).unwrap());
+    assert_eq!(http.len(), data.len() as u64);
+
+    let archive = WimArchive::open(Arc::clone(&http) as Arc<dyn ReadAt>).unwrap();
+    let vstats = verify_archive(&archive, 8).unwrap();
+    assert!(vstats.total_blobs > 0);
+    let hstats = http.stats();
+    assert!(hstats.cache_hits > 0, "expected block cache hits, got {hstats:?}");
+
+    #[cfg(unix)]
+    {
+        use wim_core::apply_image;
+        let base_tmp = std::env::temp_dir().join(format!("wimrs_m7_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let astats = apply_image(&archive, 1, &base_tmp, &ApplyOptions::default()).unwrap();
+        assert!(astats.files_extracted + astats.empty_files_created > 0);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
