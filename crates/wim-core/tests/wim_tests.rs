@@ -580,3 +580,106 @@ fn milestone3_unix_apply_wimlib_fixtures() {
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn milestone5_unix_apply_symlinks_rpfix_and_sparse() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::process::Command;
+    use wim_core::apply_image;
+
+    if Command::new("wimlib-imagex").arg("--version").output().is_err() {
+        return;
+    }
+
+    let base_tmp = std::env::temp_dir().join(format!("wimrs_m5_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+    let src_dir = base_tmp.join("src");
+    let sub_dir = src_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let src_canon = std::fs::canonicalize(&src_dir).unwrap();
+
+    std::fs::write(src_canon.join("empty.txt"), b"").unwrap();
+    let mut sparse_payload = vec![0u8; 64 * 1024];
+    sparse_payload[..8192].fill(b'A');
+    sparse_payload[56 * 1024..].fill(b'Z');
+    let target_file = src_canon.join("sub/target.txt");
+    std::fs::write(&target_file, &sparse_payload).unwrap();
+    std::fs::hard_link(&target_file, src_canon.join("hl_link.txt")).unwrap();
+
+    symlink("sub/target.txt", src_canon.join("rel_link")).unwrap();
+    symlink(src_canon.join("sub/target.txt"), src_canon.join("abs_link")).unwrap();
+
+    let wim_path = base_tmp.join("symlinks.wim");
+    let cap_out = Command::new("wimlib-imagex")
+        .args([
+            "capture",
+            src_canon.to_str().unwrap(),
+            wim_path.to_str().unwrap(),
+            "test",
+            "--rpfix",
+            "--quiet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cap_out.status.success(),
+        "wimlib-imagex capture failed: {}",
+        String::from_utf8_lossy(&cap_out.stderr)
+    );
+
+    let archive = WimArchive::open_file(&wim_path).unwrap();
+
+    let out_rpfix = base_tmp.join("out_rpfix");
+    let stats = apply_image(
+        &archive,
+        1,
+        &out_rpfix,
+        &ApplyOptions {
+            rpfix: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out_canon = std::fs::canonicalize(&out_rpfix).unwrap();
+
+    let rel_got = std::fs::read_link(out_rpfix.join("rel_link")).unwrap();
+    assert_eq!(rel_got, Path::new("sub/target.txt"));
+    let abs_got = std::fs::read_link(out_rpfix.join("abs_link")).unwrap();
+    assert_eq!(abs_got, out_canon.join("sub/target.txt"));
+    assert!(!abs_got.to_string_lossy().contains("//"));
+
+    assert!(std::fs::read(out_rpfix.join("empty.txt")).unwrap().is_empty());
+    let data_got = std::fs::read(out_rpfix.join("sub/target.txt")).unwrap();
+    assert_eq!(data_got, sparse_payload);
+
+    let m_target = std::fs::symlink_metadata(out_rpfix.join("sub/target.txt")).unwrap();
+    let m_link = std::fs::symlink_metadata(out_rpfix.join("hl_link.txt")).unwrap();
+    assert_eq!(m_target.ino(), m_link.ino());
+    assert_eq!(m_target.nlink(), 2);
+    assert_eq!(stats.symlinks_created, 2);
+    assert_eq!(stats.hard_links_created, 1);
+    assert_eq!(stats.empty_files_created, 1);
+
+    let out_norpfix = base_tmp.join("out_norpfix");
+    apply_image(
+        &archive,
+        1,
+        &out_norpfix,
+        &ApplyOptions {
+            rpfix: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_link(out_norpfix.join("abs_link")).unwrap(),
+        Path::new("/sub/target.txt")
+    );
+    assert_eq!(
+        std::fs::read_link(out_norpfix.join("rel_link")).unwrap(),
+        Path::new("sub/target.txt")
+    );
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}
