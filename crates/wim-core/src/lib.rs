@@ -1,4 +1,6 @@
 pub mod apply;
+#[cfg(feature = "async")]
+pub mod async_io;
 pub mod blob_table;
 pub mod codec;
 pub mod error;
@@ -21,6 +23,14 @@ use sha1::{Digest, Sha1};
 pub use apply::{
     ApplyOptions, ApplyPhase, ApplyProgress, ApplyStats, ApplyWarnings, ProgressAction,
     ProgressCallback, apply_image,
+};
+#[cfg(feature = "async")]
+pub use async_io::{
+    AsyncApplyOptions, AsyncApplySink, AsyncHttpRangeOptions, AsyncHttpRangeSource, AsyncReadAt,
+    AsyncToSyncReadAt, AsyncWimArchive, AsyncWriteAt, BoxAsyncWrite, BoxFuture, MemoryApplySink,
+    MemoryWriteAt, SinkEntryInfo, SinkStreamKind, SyncToAsyncReadAt, TokioFileSource,
+    TokioFileWriter, apply_image_async, apply_to_sink_async, read_resource_to_vec_async,
+    stream_non_solid_resource_async, stream_solid_resource_async,
 };
 pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, SolidResource};
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};

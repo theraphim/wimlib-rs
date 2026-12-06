@@ -75,16 +75,16 @@ pub struct HttpRangeStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedUrl {
-    is_https: bool,
-    host: String,
-    port: u16,
-    host_header: String,
-    target: String,
+pub(crate) struct ParsedUrl {
+    pub(crate) is_https: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) host_header: String,
+    pub(crate) target: String,
 }
 
 impl ParsedUrl {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         let no_frag = raw.split('#').next().unwrap_or(raw);
         if no_frag.contains(['\r', '\n', '\0']) {
             return Err(WimError::InvalidPath("control character in HTTP URL".into()));
@@ -179,13 +179,19 @@ impl ParsedUrl {
         })
     }
 
-    fn same_origin(&self, other: &Self) -> bool {
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    pub(crate) fn to_uri_string(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
+        format!("{scheme}://{}{}", self.host_header, self.target)
+    }
+
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
         self.is_https == other.is_https
             && self.port == other.port
             && self.host.eq_ignore_ascii_case(&other.host)
     }
 
-    fn resolve_location(&self, location: &str) -> Result<Self> {
+    pub(crate) fn resolve_location(&self, location: &str) -> Result<Self> {
         let loc = location.trim();
         if loc.contains(['\r', '\n', '\0']) {
             return Err(WimError::Apply("invalid control char in redirect Location".into()));
