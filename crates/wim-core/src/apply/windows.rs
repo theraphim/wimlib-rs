@@ -36,10 +36,8 @@ use windows_sys::Win32::Security::{
     GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     SACL_SECURITY_INFORMATION, SE_BACKUP_NAME, SE_CREATE_SYMBOLIC_LINK_NAME,
-    SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PRESENT, SE_MANAGE_VOLUME_NAME,
-    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SACL_AUTO_INHERITED, SE_SACL_AUTO_INHERIT_REQ,
-    SE_SECURITY_NAME, SE_SELF_RELATIVE, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
+    SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SECURITY_NAME,
+    SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CloseEncryptedFileRaw, DELETE,
@@ -81,6 +79,7 @@ use crate::reparse::{
     fix_windows_link_reparse_data,
 };
 use crate::resource::{stream_non_solid_resource_with, stream_solid_resource_filtered};
+use crate::security::prepare_windows_security_descriptor;
 use crate::tagged_items::XattrEntry;
 
 use super::plan::{
@@ -2689,50 +2688,16 @@ fn set_security_descriptor(
     sd_degraded: &AtomicU64,
     sd_ignored: &AtomicU64,
 ) -> Result<()> {
-    let mut aligned = vec![0u32; raw_sd.len().div_ceil(4)];
-    unsafe {
-        core::ptr::copy_nonoverlapping(raw_sd.as_ptr(), aligned.as_mut_ptr().cast::<u8>(), raw_sd.len());
-    }
-
-    let (self_relative, orig_control, owner_off, group_off, sacl_off, dacl_off) =
-        if raw_sd.len() >= 20 {
-            let ctrl = u16::from_le_bytes([raw_sd[2], raw_sd[3]]);
-            (
-                (ctrl & SE_SELF_RELATIVE) != 0,
-                ctrl,
-                u32::from_le_bytes([raw_sd[4], raw_sd[5], raw_sd[6], raw_sd[7]]),
-                u32::from_le_bytes([raw_sd[8], raw_sd[9], raw_sd[10], raw_sd[11]]),
-                u32::from_le_bytes([raw_sd[12], raw_sd[13], raw_sd[14], raw_sd[15]]),
-                u32::from_le_bytes([raw_sd[16], raw_sd[17], raw_sd[18], raw_sd[19]]),
-            )
-        } else {
-            (false, 0, 0, 0, 0, 0)
-        };
-
-    if raw_sd.len() >= 4 {
-        let mut control = u16::from_le_bytes([raw_sd[2], raw_sd[3]]);
-        if (control & SE_DACL_AUTO_INHERITED) != 0 {
-            control |= SE_DACL_AUTO_INHERIT_REQ;
-        }
-        if (control & SE_SACL_AUTO_INHERITED) != 0 {
-            control |= SE_SACL_AUTO_INHERIT_REQ;
-        }
-        let ctrl_bytes = control.to_le_bytes();
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(aligned.as_mut_ptr().cast::<u8>(), raw_sd.len())
-        };
-        bytes[2] = ctrl_bytes[0];
-        bytes[3] = ctrl_bytes[1];
-    }
+    let mut prep = prepare_windows_security_descriptor(raw_sd);
 
     let mut info = 0u32;
-    if !self_relative || owner_off != 0 {
+    if prep.has_owner {
         info |= OWNER_SECURITY_INFORMATION;
     }
-    if !self_relative || group_off != 0 {
+    if prep.has_group {
         info |= GROUP_SECURITY_INFORMATION;
     }
-    if !self_relative || dacl_off != 0 || (orig_control & SE_DACL_PRESENT) != 0 {
+    if prep.has_dacl {
         info |= DACL_SECURITY_INFORMATION;
     }
 
@@ -2741,7 +2706,7 @@ fn set_security_descriptor(
         info |= SACL_SECURITY_INFORMATION
             | LABEL_SECURITY_INFORMATION
             | BACKUP_SECURITY_INFORMATION;
-    } else if !self_relative || sacl_off != 0 {
+    } else if prep.has_sacl {
         if options.strict_acls {
             return Err(nt_err(
                 "set security descriptor",
@@ -2759,7 +2724,7 @@ fn set_security_descriptor(
         return Ok(());
     }
 
-    let sd_ptr: PSECURITY_DESCRIPTOR = aligned.as_mut_ptr().cast();
+    let sd_ptr: PSECURITY_DESCRIPTOR = prep.aligned.as_mut_ptr().cast();
 
     loop {
         let status = unsafe { NtSetSecurityObject(h, info, sd_ptr) };
