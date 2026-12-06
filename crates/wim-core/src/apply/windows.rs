@@ -1762,6 +1762,15 @@ fn copy_nt_stream(
         }
         off += n as u64;
     }
+    if off != blob_size {
+        return Err(WimError::Apply(format!(
+            "short read copying stream {} to {}: expected {} bytes, got {}",
+            utf16_to_display(src_rel),
+            utf16_to_display(dst_rel),
+            blob_size,
+            off,
+        )));
+    }
     if dst.is_sparse {
         set_end_of_file(dst.handle.as_raw(), blob_size, &dst.rel_utf16)?;
     }
@@ -2836,6 +2845,22 @@ fn apply_metadata_at(
         }
     }
 
+    apply_basic_info(handle.as_raw(), rel_utf16, inode, is_root, options)?;
+
+    Ok(())
+}
+
+/// Applies file attributes and timestamps via `FileBasicInformation` on an open handle.
+///
+/// On NTFS, `NtSetInformationFile(FileBasicInformation)` updates both `$STANDARD_INFORMATION`
+/// and the specific `$FILE_NAME` directory index entry associated with `h`.
+fn apply_basic_info(
+    h: HANDLE,
+    rel_utf16: &[u16],
+    inode: &Inode,
+    is_root: bool,
+    options: &ApplyOptions,
+) -> Result<()> {
     let attrs = {
         let mut mask = SPECIAL_ATTRIBUTES;
         if inode.is_directory() {
@@ -2867,7 +2892,7 @@ fn apply_metadata_at(
     let mut iosb = IO_STATUS_BLOCK::default();
     let status = unsafe {
         NtSetInformationFile(
-            handle.as_raw(),
+            h,
             &mut iosb,
             (&raw const basic).cast(),
             core::mem::size_of::<FILE_BASIC_INFORMATION>() as u32,
@@ -2895,6 +2920,25 @@ fn apply_nondir_metadata(
     };
     let inode = &metadata.inodes[inode_idx];
     if features.hard_links {
+        // Sync secondary aliases' $FILE_NAME directory index entries before primary_pi
+        // applies potentially restrictive DACLs; close each handle before the next alias.
+        for &alias_pi in &plan.inode_aliases[inode_idx] {
+            if alias_pi == primary_pi {
+                continue;
+            }
+            let apd = &plan.planned_dentries[alias_pi];
+            let (h, _) = root
+                .open_relative(&apd.rel_path_utf16, FILE_WRITE_ATTRIBUTES, 0, FILE_OPEN, 0)
+                .map_err(|status| {
+                    nt_err(
+                        "open hard link for basic info",
+                        &utf16_to_display(&apd.rel_path_utf16),
+                        status,
+                    )
+                })?;
+            apply_basic_info(h.as_raw(), &apd.rel_path_utf16, inode, false, options)?;
+            drop(h);
+        }
         let pd = &plan.planned_dentries[primary_pi];
         apply_metadata_at(
             root,
