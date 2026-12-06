@@ -1,8 +1,10 @@
 pub mod plan;
 pub mod sparse;
+#[cfg(unix)]
+pub mod unix;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::WimArchive;
 use crate::error::{Result, WimError};
@@ -120,9 +122,28 @@ pub fn apply_image(
     options: &ApplyOptions,
 ) -> Result<ApplyStats> {
     options.validate()?;
-    let _target_dir = target_dir.as_ref();
-    let _metadata = archive.read_image_metadata(image_index)?;
-    Err(WimError::UnsupportedFeature(
-        "target extraction backend is not implemented yet".into(),
-    ))
+    let target_dir = target_dir.as_ref();
+    let t_meta = Instant::now();
+    let metadata = archive.read_image_metadata(image_index)?;
+    let metadata_time = t_meta.elapsed();
+
+    #[cfg(unix)]
+    {
+        unix::apply_unix(
+            archive,
+            image_index,
+            &metadata,
+            metadata_time,
+            target_dir,
+            options,
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (target_dir, metadata, metadata_time);
+        Err(WimError::UnsupportedFeature(
+            "target extraction backend is not implemented yet".into(),
+        ))
+    }
 }

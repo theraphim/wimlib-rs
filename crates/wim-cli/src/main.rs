@@ -17,8 +17,8 @@ use wim_core::reparse::{
     IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF,
 };
 use wim_core::{
-    Inode, StreamEntry, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimArchive, WindowsArch,
-    verify_archive,
+    ApplyOptions, Inode, StreamEntry, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimArchive,
+    WindowsArch, apply_image, verify_archive,
 };
 
 #[derive(Parser)]
@@ -57,6 +57,48 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+    /// Extract an image from a WIM/ESD file to a target directory
+    Apply {
+        /// Path to the .wim / .esd file
+        file: PathBuf,
+        /// 1-based image index or image name
+        image: String,
+        /// Destination directory (created if absent)
+        target_dir: PathBuf,
+        /// Worker threads (0 = all available logical CPUs)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Force fixing absolute symlink/junction targets to destination root
+        #[arg(long, conflicts_with = "norpfix")]
+        rpfix: bool,
+        /// Disable fixing absolute symlink/junction targets
+        #[arg(long)]
+        norpfix: bool,
+        /// Do not restore ACLs / security descriptors or Linux security xattrs
+        #[arg(long, conflicts_with = "strict_acls")]
+        no_acls: bool,
+        /// Fail if ACLs, security descriptors, or POSIX ownership cannot be restored
+        #[arg(long)]
+        strict_acls: bool,
+        /// Fail if symbolic links or reparse points cannot be created
+        #[arg(long)]
+        strict_symlinks: bool,
+        /// Fail if DOS 8.3 short names cannot be restored
+        #[arg(long)]
+        strict_short_names: bool,
+        /// Fail if file/directory timestamps cannot be restored
+        #[arg(long)]
+        strict_timestamps: bool,
+        /// Restore POSIX ownership/mode/device metadata (`TAG_WIMLIB_UNIX_DATA`)
+        #[arg(long)]
+        unix_data: bool,
+        /// Skip uncompressed SHA-1 digest verification during extraction
+        #[arg(long)]
+        no_verify: bool,
+        /// Do not restore timestamps
+        #[arg(long)]
+        no_timestamps: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,6 +112,45 @@ fn main() -> Result<()> {
             detailed,
             stats,
         } => cmd_dir(&file, &image, detailed, stats),
+        Command::Apply {
+            file,
+            image,
+            target_dir,
+            threads,
+            rpfix,
+            norpfix,
+            no_acls,
+            strict_acls,
+            strict_symlinks,
+            strict_short_names,
+            strict_timestamps,
+            unix_data,
+            no_verify,
+            no_timestamps,
+        } => cmd_apply(
+            &file,
+            &image,
+            &target_dir,
+            ApplyOptions {
+                threads,
+                verify_hashes: !no_verify,
+                rpfix: if rpfix {
+                    Some(true)
+                } else if norpfix {
+                    Some(false)
+                } else {
+                    None
+                },
+                no_acls,
+                strict_acls,
+                strict_symlinks,
+                strict_short_names,
+                strict_timestamps,
+                unix_data,
+                preserve_timestamps: !no_timestamps,
+                max_solid_in_flight: None,
+            },
+        ),
     }
 }
 
@@ -615,4 +696,127 @@ fn format_filetime_utc(ft: u64) -> String {
 
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn cmd_apply(
+    file: &std::path::Path,
+    image_spec: &str,
+    target_dir: &std::path::Path,
+    options: ApplyOptions,
+) -> Result<()> {
+    let eff_threads = if options.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        options.threads
+    };
+
+    let t_total = Instant::now();
+    let t_open = Instant::now();
+    let archive = WimArchive::open_file(file)?;
+    let open_time = t_open.elapsed();
+    let idx = archive.resolve_image_index(image_spec)?;
+    let xml = archive.read_xml().ok();
+    let image_name = xml
+        .as_ref()
+        .and_then(|x| x.images.iter().find(|i| i.index == idx))
+        .and_then(|i| i.name.as_deref())
+        .unwrap_or("-");
+
+    let stats = apply_image(&archive, idx, target_dir, &options)?;
+    let total_wall = t_total.elapsed();
+    let apply_wall = stats.create_tree_time + stats.extract_time + stats.metadata_apply_time;
+    let total_mib = mib(stats.uncompressed_bytes_written);
+    let rate = if apply_wall.as_secs_f64() > 0.0 {
+        total_mib / apply_wall.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    println!(
+        "Applied {} image #{} ({image_name}) -> {} (threads={eff_threads})",
+        file.display(),
+        stats.image_index,
+        target_dir.display()
+    );
+    println!(
+        "Objects: {} dirs, {} data files ({} empty), {} hard links, {} symlinks, {} reparse points, {} named ADS",
+        stats.dirs_created,
+        stats.files_extracted,
+        stats.empty_files_created,
+        stats.hard_links_created,
+        stats.symlinks_created,
+        stats.reparse_points_set,
+        stats.named_streams_extracted
+    );
+    println!(
+        "Bytes: {:.2} MiB written ({:.2} MiB unique blobs), verify_hashes={}",
+        total_mib,
+        mib(stats.unique_blob_bytes),
+        options.verify_hashes
+    );
+    println!(
+        "Time: total={:.3}s (open={:.3}s, meta={:.3}s, plan={:.3}s, tree={:.3}s, extract={:.3}s, meta_apply={:.3}s)  Throughput: {:.1} MiB/s",
+        total_wall.as_secs_f64(),
+        open_time.as_secs_f64(),
+        stats.metadata_time.as_secs_f64(),
+        stats.plan_time.as_secs_f64(),
+        stats.create_tree_time.as_secs_f64(),
+        stats.extract_time.as_secs_f64(),
+        stats.metadata_apply_time.as_secs_f64(),
+        rate
+    );
+
+    let w = &stats.warnings;
+    let mut warn_parts = Vec::new();
+    if w.invalid_names_skipped > 0 {
+        warn_parts.push(format!("invalid_names_skipped={}", w.invalid_names_skipped));
+    }
+    if w.case_conflicts_skipped > 0 {
+        warn_parts.push(format!("case_conflicts_skipped={}", w.case_conflicts_skipped));
+    }
+    if w.security_descriptors_ignored > 0 {
+        warn_parts.push(format!("sd_ignored={}", w.security_descriptors_ignored));
+    }
+    if w.security_descriptors_degraded > 0 {
+        warn_parts.push(format!("sd_degraded={}", w.security_descriptors_degraded));
+    }
+    if w.named_streams_ignored > 0 {
+        warn_parts.push(format!("ads_ignored={}", w.named_streams_ignored));
+    }
+    if w.dos_attributes_ignored > 0 {
+        warn_parts.push(format!("dos_attrs_ignored={}", w.dos_attributes_ignored));
+    }
+    if w.short_names_ignored > 0 {
+        warn_parts.push(format!("short_names_ignored={}", w.short_names_ignored));
+    }
+    if w.short_name_failures > 0 {
+        warn_parts.push(format!("short_name_failures={}", w.short_name_failures));
+    }
+    if w.other_reparse_points_ignored > 0 {
+        warn_parts.push(format!("other_rp_ignored={}", w.other_reparse_points_ignored));
+    }
+    if w.symlink_failures > 0 {
+        warn_parts.push(format!("symlink_failures={}", w.symlink_failures));
+    }
+    if w.xattrs_ignored > 0 {
+        warn_parts.push(format!("xattrs_ignored={}", w.xattrs_ignored));
+    }
+    if w.object_ids_ignored > 0 {
+        warn_parts.push(format!("object_ids_ignored={}", w.object_ids_ignored));
+    }
+    if w.efs_ignored > 0 {
+        warn_parts.push(format!("efs_ignored={}", w.efs_ignored));
+    }
+    if w.sparse_files_ignored > 0 {
+        warn_parts.push(format!("sparse_ignored={}", w.sparse_files_ignored));
+    }
+    if w.compressed_files_ignored > 0 {
+        warn_parts.push(format!("compressed_ignored={}", w.compressed_files_ignored));
+    }
+    if !warn_parts.is_empty() {
+        println!("Notes: {}", warn_parts.join(", "));
+    }
+    Ok(())
 }

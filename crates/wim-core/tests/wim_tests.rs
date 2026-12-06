@@ -18,8 +18,8 @@ use wim_core::security::SecurityTable;
 use wim_core::tagged_items::{parse_old_linux_xattrs, parse_xattrs};
 use wim_core::{
     ApplyOptions, CompressionType, Dentry, ImageMetadata, Inode, MsCompressDecompressor,
-    WimArchive, WimError, WimXml, filetime_to_unix_timespec, is_valid_dentry_component_unix,
-    is_valid_dentry_component_windows, verify_archive,
+    WimArchive, WimError, WimXml, apply_image, filetime_to_unix_timespec,
+    is_valid_dentry_component_unix, is_valid_dentry_component_windows, verify_archive,
 };
 use wim_core::apply::{ApplyPlan, SupportedFeatures, write_sparse_chunks};
 
@@ -546,4 +546,36 @@ fn milestone2_sparse_writer_and_apply_planner() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn milestone3_unix_apply_wimlib_fixtures() {
+    let fixture_dir = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims");
+    if !fixture_dir.exists() {
+        return;
+    }
+
+    let base_tmp = std::env::temp_dir().join(format!("wimrs_m3_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+
+    for name in [
+        "empty_dacl.wim",
+        "longpaths.wim",
+        "duplicate_names.wim",
+        "dotdot.wim",
+        "linux_xattrs_old.wim",
+    ] {
+        let out_dir = base_tmp.join(name.trim_end_matches(".wim"));
+        let wim = WimArchive::open_file(fixture_dir.join(name)).unwrap();
+        let stats = apply_image(&wim, 1, &out_dir, &ApplyOptions::default())
+            .unwrap_or_else(|e| panic!("apply {name}: {e}"));
+        assert!(out_dir.exists(), "{name} output dir missing");
+        if name == "duplicate_names.wim" {
+            assert_eq!(stats.files_extracted, 1);
+            assert!(out_dir.join("1").exists());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }
