@@ -784,6 +784,11 @@ pub(crate) fn apply_windows(
     let (dirs_total, files_total, bytes_total, unique_bytes_total) =
         windows_plan_totals(&plan, metadata, features);
     reporter.set_totals(dirs_total, files_total, bytes_total, unique_bytes_total);
+    let tree_items_total = (plan.dir_plan_idxs.len() + plan.nondir_inodes.len()) as u64;
+    let metadata_total = (plan.nondir_inodes.len()
+        + plan.dir_plan_idxs.len()
+        + usize::from(plan.root_inode_idx.is_some())) as u64;
+    reporter.set_phase_totals(tree_items_total, metadata_total);
 
     let eff_threads = if options.threads == 0 {
         std::thread::available_parallelism()
@@ -812,6 +817,7 @@ pub(crate) fn apply_windows(
         create_directory_at(&root, pd.rel_path_utf16.as_slice(), &pd.short_name, inode, features, options, &counters)?;
         stats.dirs_created += 1;
         reporter.add_dirs(1);
+        reporter.add_tree_items(1);
         reporter.maybe_emit(ApplyPhase::CreatingTree)?;
     }
 
@@ -832,6 +838,7 @@ pub(crate) fn apply_windows(
                 &counters,
                 reporter,
             )?;
+            reporter.add_tree_items(1);
             reporter.maybe_emit(ApplyPhase::CreatingTree)?;
         }
     } else {
@@ -862,6 +869,7 @@ pub(crate) fn apply_windows(
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
                         }
+                        reporter.add_tree_items(1);
                         if let Err(e) = reporter.maybe_emit(ApplyPhase::CreatingTree) {
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
@@ -952,6 +960,7 @@ pub(crate) fn apply_windows(
         for &inode_idx in &plan.nondir_inodes {
             reporter.check_cancelled()?;
             apply_nondir_metadata(&root, &plan, metadata, inode_idx, features, options, &counters)?;
+            reporter.add_metadata(1);
             reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
         }
     } else {
@@ -978,6 +987,7 @@ pub(crate) fn apply_windows(
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
                         }
+                        reporter.add_metadata(1);
                         if let Err(e) = reporter.maybe_emit(ApplyPhase::ApplyingMetadata) {
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
@@ -1009,6 +1019,7 @@ pub(crate) fn apply_windows(
             options,
             &counters,
         )?;
+        reporter.add_metadata(1);
         reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
     }
 
@@ -1023,6 +1034,7 @@ pub(crate) fn apply_windows(
             options,
             &counters,
         )?;
+        reporter.add_metadata(1);
     }
     stats.metadata_apply_time = t_meta.elapsed();
 

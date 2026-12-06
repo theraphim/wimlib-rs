@@ -736,6 +736,10 @@ fn milestone6_apply_progress_and_cancellation() {
     let last = recorded.last().unwrap();
     assert_eq!(last.dirs_created, stats.dirs_created);
     assert_eq!(last.dirs_created, last.dirs_total);
+    assert_eq!(last.tree_items_created, last.tree_items_total);
+    assert_eq!(last.metadata_applied, last.metadata_total);
+    assert!(last.tree_items_total >= last.dirs_total);
+    assert!(last.metadata_total >= last.dirs_total);
     assert_eq!(last.files_extracted, last.files_total);
     assert_eq!(last.bytes_written, stats.uncompressed_bytes_written);
     assert_eq!(last.bytes_written, last.bytes_total);

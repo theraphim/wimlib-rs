@@ -760,17 +760,33 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-fn progress_percent(p: &ApplyProgress) -> f64 {
-    if p.bytes_total > 0 {
-        (p.bytes_written.min(p.bytes_total) as f64 * 100.0) / p.bytes_total as f64
-    } else if p.files_total > 0 {
-        (p.files_extracted.min(p.files_total) as f64 * 100.0) / p.files_total as f64
-    } else if p.dirs_total > 0 {
-        (p.dirs_created.min(p.dirs_total) as f64 * 100.0) / p.dirs_total as f64
-    } else if p.phase == ApplyPhase::Done {
-        100.0
+fn ratio_percent(done: u64, total: u64) -> f64 {
+    if total > 0 {
+        (done.min(total) as f64 * 100.0) / total as f64
     } else {
         0.0
+    }
+}
+
+fn progress_percent(p: &ApplyProgress) -> f64 {
+    match p.phase {
+        ApplyPhase::ReadingMetadata | ApplyPhase::Planning => 0.0,
+        ApplyPhase::CreatingTree => {
+            if p.tree_items_total > 0 {
+                ratio_percent(p.tree_items_created, p.tree_items_total)
+            } else {
+                ratio_percent(p.dirs_created, p.dirs_total)
+            }
+        }
+        ApplyPhase::ExtractingData => {
+            if p.bytes_total > 0 {
+                ratio_percent(p.bytes_written, p.bytes_total)
+            } else {
+                ratio_percent(p.files_extracted, p.files_total)
+            }
+        }
+        ApplyPhase::ApplyingMetadata => ratio_percent(p.metadata_applied, p.metadata_total),
+        ApplyPhase::Done => 100.0,
     }
 }
 
@@ -793,6 +809,7 @@ enum BarMode {
     TreeBar,
     BytesBar,
     FilesBar,
+    MetadataBar,
 }
 
 fn make_style(template: &str) -> ProgressStyle {
@@ -843,6 +860,39 @@ fn switch_to_bar(
     *last_mode = Some(mode);
 }
 
+struct CountBarSpec {
+    mode: BarMode,
+    template: &'static str,
+    len: u64,
+    pos: u64,
+    msg: &'static str,
+}
+
+fn update_count_bar(
+    pb: &ProgressBar,
+    last_mode: &mut Option<BarMode>,
+    phase_changed: bool,
+    spec: CountBarSpec,
+) {
+    if *last_mode != Some(spec.mode) {
+        switch_to_bar(
+            pb,
+            last_mode,
+            spec.mode,
+            make_style(spec.template),
+            spec.len,
+            spec.pos,
+            spec.msg,
+        );
+    } else {
+        pb.set_length(spec.len);
+        pb.set_position(spec.pos);
+        if phase_changed {
+            pb.set_message(spec.msg);
+        }
+    }
+}
+
 fn update_progress_bar(
     pb: &ProgressBar,
     last_phase: &mut Option<ApplyPhase>,
@@ -850,6 +900,7 @@ fn update_progress_bar(
     p: &ApplyProgress,
 ) {
     let prev_phase = *last_phase;
+    let phase_changed = prev_phase != Some(p.phase);
     match p.phase {
         ApplyPhase::ReadingMetadata => {
             switch_to_spinner(pb, last_mode, prev_phase, p.phase, "reading metadata");
@@ -858,32 +909,34 @@ fn update_progress_bar(
             switch_to_spinner(pb, last_mode, prev_phase, p.phase, "planning extraction");
         }
         ApplyPhase::CreatingTree => {
-            if p.dirs_total > 0 {
-                if *last_mode != Some(BarMode::TreeBar) {
-                    switch_to_bar(
-                        pb,
-                        last_mode,
-                        BarMode::TreeBar,
-                        make_style(
-                            "{spinner:.cyan} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
-                        ),
-                        p.dirs_total,
-                        p.dirs_created,
-                        "creating tree",
-                    );
-                } else {
-                    pb.set_position(p.dirs_created);
-                    if prev_phase != Some(ApplyPhase::CreatingTree) {
-                        pb.set_message("creating tree");
-                    }
-                }
+            let (pos, total) = if p.tree_items_total > 0 {
+                (p.tree_items_created, p.tree_items_total)
             } else {
-                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "creating tree");
+                (p.dirs_created, p.dirs_total)
+            };
+            if total > 0 {
+                update_count_bar(
+                    pb,
+                    last_mode,
+                    phase_changed,
+                    CountBarSpec {
+                        mode: BarMode::TreeBar,
+                        template: "{spinner:.cyan} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+                        len: total,
+                        pos,
+                        msg: "[1/3] creating tree",
+                    },
+                );
+            } else {
+                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "[1/3] creating tree");
             }
         }
         ApplyPhase::ExtractingData => {
             if p.bytes_total > 0 {
-                let msg = format!("files {}/{}", p.files_extracted, p.files_total);
+                let msg = format!(
+                    "[2/3] extracting (files {}/{})",
+                    p.files_extracted, p.files_total
+                );
                 if *last_mode != Some(BarMode::BytesBar) {
                     switch_to_bar(
                         pb,
@@ -901,30 +954,39 @@ fn update_progress_bar(
                     pb.set_message(msg);
                 }
             } else if p.files_total > 0 {
-                if *last_mode != Some(BarMode::FilesBar) {
-                    switch_to_bar(
-                        pb,
-                        last_mode,
-                        BarMode::FilesBar,
-                        make_style(
-                            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
-                        ),
-                        p.files_total,
-                        p.files_extracted,
-                        "extracting",
-                    );
-                } else {
-                    pb.set_position(p.files_extracted);
-                    if prev_phase != Some(ApplyPhase::ExtractingData) {
-                        pb.set_message("extracting");
-                    }
-                }
+                update_count_bar(
+                    pb,
+                    last_mode,
+                    phase_changed,
+                    CountBarSpec {
+                        mode: BarMode::FilesBar,
+                        template: "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+                        len: p.files_total,
+                        pos: p.files_extracted,
+                        msg: "[2/3] extracting",
+                    },
+                );
             } else {
-                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "extracting");
+                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "[2/3] extracting");
             }
         }
         ApplyPhase::ApplyingMetadata => {
-            switch_to_spinner(pb, last_mode, prev_phase, p.phase, "applying metadata");
+            if p.metadata_total > 0 {
+                update_count_bar(
+                    pb,
+                    last_mode,
+                    phase_changed,
+                    CountBarSpec {
+                        mode: BarMode::MetadataBar,
+                        template: "{spinner:.cyan} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} {msg}",
+                        len: p.metadata_total,
+                        pos: p.metadata_applied,
+                        msg: "[3/3] applying metadata",
+                    },
+                );
+            } else {
+                switch_to_spinner(pb, last_mode, prev_phase, p.phase, "[3/3] applying metadata");
+            }
         }
         ApplyPhase::Done => {}
     }
@@ -942,17 +1004,21 @@ fn write_json_progress(p: &ApplyProgress, start: Instant) {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(
         err,
-        "{{\"phase\":\"{}\",\"percent\":{:.2},\"dirs_created\":{},\"dirs_total\":{},\"files_extracted\":{},\"files_total\":{},\"bytes_written\":{},\"bytes_total\":{},\"unique_bytes_read\":{},\"unique_bytes_total\":{},\"elapsed_ms\":{},\"mib_per_sec\":{:.2}}}",
+        "{{\"phase\":\"{}\",\"percent\":{:.2},\"dirs_created\":{},\"dirs_total\":{},\"tree_items_created\":{},\"tree_items_total\":{},\"files_extracted\":{},\"files_total\":{},\"bytes_written\":{},\"bytes_total\":{},\"unique_bytes_read\":{},\"unique_bytes_total\":{},\"metadata_applied\":{},\"metadata_total\":{},\"elapsed_ms\":{},\"mib_per_sec\":{:.2}}}",
         p.phase.as_str(),
         pct,
         p.dirs_created,
         p.dirs_total,
+        p.tree_items_created,
+        p.tree_items_total,
         p.files_extracted,
         p.files_total,
         p.bytes_written,
         p.bytes_total,
         p.unique_bytes_read,
         p.unique_bytes_total,
+        p.metadata_applied,
+        p.metadata_total,
         elapsed_ms,
         rate
     );

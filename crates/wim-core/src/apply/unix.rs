@@ -134,6 +134,10 @@ pub(crate) fn apply_unix(
 
     let (dirs_total, files_total, bytes_total, unique_bytes_total) = unix_plan_totals(&plan);
     reporter.set_totals(dirs_total, files_total, bytes_total, unique_bytes_total);
+    let tree_items_total = (plan.dir_plan_idxs.len() + plan.empty_nondir_inodes.len()) as u64;
+    let metadata_total =
+        (plan.dir_plan_idxs.len() + usize::from(plan.root_inode_idx.is_some())) as u64;
+    reporter.set_phase_totals(tree_items_total, metadata_total);
 
     let eff_threads = if options.threads == 0 {
         std::thread::available_parallelism()
@@ -169,6 +173,7 @@ pub(crate) fn apply_unix(
         mkdir_replace(&dir_path)?;
         stats.dirs_created += 1;
         reporter.add_dirs(1);
+        reporter.add_tree_items(1);
         reporter.maybe_emit(ApplyPhase::CreatingTree)?;
     }
 
@@ -185,6 +190,7 @@ pub(crate) fn apply_unix(
             empty_files_created.fetch_add(created, Ordering::Relaxed);
             hard_links_created.fetch_add(links, Ordering::Relaxed);
             reporter.add_files(created);
+            reporter.add_tree_items(1);
             reporter.maybe_emit(ApplyPhase::CreatingTree)?;
         }
     } else {
@@ -209,6 +215,7 @@ pub(crate) fn apply_unix(
                         empty_files_created.fetch_add(created, Ordering::Relaxed);
                         hard_links_created.fetch_add(links, Ordering::Relaxed);
                         reporter.add_files(created);
+                        reporter.add_tree_items(1);
                         reporter.maybe_emit(ApplyPhase::CreatingTree)?;
                     }
                     Ok(())
@@ -600,10 +607,12 @@ pub(crate) fn apply_unix(
         let inode = &metadata.inodes[pd.inode_idx];
         let dir_path = target_dir.join(&pd.rel_path_unix);
         apply_unix_metadata_path(&dir_path, inode, false, options)?;
+        reporter.add_metadata(1);
         reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
     }
     if let Some(root_inode_idx) = plan.root_inode_idx {
         apply_unix_metadata_path(target_dir, &metadata.inodes[root_inode_idx], false, options)?;
+        reporter.add_metadata(1);
     }
     stats.metadata_apply_time = t_meta.elapsed();
     reporter.emit_phase(ApplyPhase::Done)?;

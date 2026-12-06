@@ -1569,6 +1569,8 @@ fn assert_progress_sequence_and_totals(
     assert_eq!(final_watch.phase, ApplyPhase::Done);
     assert_eq!(final_watch.dirs_created, stats.dirs_created);
     assert_eq!(final_watch.dirs_created, final_watch.dirs_total);
+    assert_eq!(final_watch.tree_items_created, final_watch.tree_items_total);
+    assert_eq!(final_watch.metadata_applied, final_watch.metadata_total);
     assert_eq!(final_watch.files_extracted, final_watch.files_total);
     assert_eq!(final_watch.bytes_written, stats.uncompressed_bytes_written);
     assert_eq!(final_watch.bytes_written, final_watch.bytes_total);
@@ -1756,6 +1758,8 @@ async fn run_progress_watch_mpsc_and_cancel_suite() {
         let watched = watch_seen.await.unwrap();
         let final_watch = watched.last().expect("watch received disk updates");
         assert_progress_sequence_and_totals(&events, final_watch, &stats);
+        assert!(final_watch.tree_items_total >= final_watch.dirs_total);
+        assert!(final_watch.metadata_total >= final_watch.dirs_total);
 
         let pre_cancel = CancellationToken::new();
         pre_cancel.cancel();
