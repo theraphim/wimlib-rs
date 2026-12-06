@@ -23,7 +23,35 @@ use super::progress::{ApplyPhase, ProgressReporter};
 use super::sparse::write_sparse_chunks;
 use super::{ApplyOptions, ApplyStats};
 
-const MAX_DIRECT_FDS: usize = 64;
+fn compute_worker_direct_fds(workers: usize) -> usize {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let cap = 65_536 as libc::rlim_t;
+    let soft = unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            let target_cur = rlim.rlim_max.min(cap);
+            if target_cur > rlim.rlim_cur {
+                let raised = libc::rlimit {
+                    rlim_cur: target_cur,
+                    rlim_max: rlim.rlim_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                    target_cur as usize
+                } else {
+                    rlim.rlim_cur as usize
+                }
+            } else {
+                rlim.rlim_cur as usize
+            }
+        } else {
+            1024
+        }
+    };
+    let avail = soft.saturating_sub(128);
+    (avail / workers.max(1)).clamp(1, 16)
+}
 
 pub fn unix_supported_features(options: &ApplyOptions) -> SupportedFeatures {
     SupportedFeatures {
@@ -215,6 +243,7 @@ pub(crate) fn apply_unix(
 
     // Phase 2a: non-solid blobs.
     let ns_count = plan.non_solid_jobs.len();
+    let max_direct_fds = compute_worker_direct_fds(eff_threads);
     if eff_threads <= 1 || ns_count <= 1 {
         let mut dec = MsCompressDecompressor::new();
         for job in &plan.non_solid_jobs {
@@ -227,6 +256,7 @@ pub(crate) fn apply_unix(
                 metadata,
                 options,
                 &mut dec,
+                max_direct_fds,
                 &files_extracted,
                 &hl_extracted,
                 &symlinks_created,
@@ -240,6 +270,7 @@ pub(crate) fn apply_unix(
         let next_ns = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let ns_workers = eff_threads.min(ns_count);
+        let max_direct_fds = compute_worker_direct_fds(ns_workers);
         std::thread::scope(|s| -> Result<()> {
             let mut handles = Vec::with_capacity(ns_workers);
             for _ in 0..ns_workers {
@@ -259,6 +290,7 @@ pub(crate) fn apply_unix(
                             metadata,
                             options,
                             &mut dec,
+                            max_direct_fds,
                             &files_extracted,
                             &hl_extracted,
                             &symlinks_created,
@@ -408,7 +440,7 @@ pub(crate) fn apply_unix(
                     let mut first_path = None;
                     for (t_idx, target) in job.targets.iter().enumerate() {
                         if matches!(target.kind, TargetStreamKind::UnnamedData) {
-                            if data_files.len() < MAX_DIRECT_FDS {
+                            if data_files.len() < max_direct_fds {
                                 let primary = &plan.planned_dentries[target.primary_plan_idx];
                                 let p = target_dir.join(&primary.rel_path_unix);
                                 let fd = open_create_nofollow(&p)?;
@@ -639,6 +671,7 @@ fn extract_non_solid_job(
     metadata: &ImageMetadata,
     options: &ApplyOptions,
     dec: &mut MsCompressDecompressor,
+    max_direct_fds: usize,
     files_extracted: &AtomicU64,
     hl_extracted: &AtomicU64,
     symlinks_created: &AtomicU64,
@@ -664,7 +697,7 @@ fn extract_non_solid_job(
     let mut first_path = None;
     for (t_idx, target) in job.targets.iter().enumerate() {
         if matches!(target.kind, TargetStreamKind::UnnamedData) {
-            if data_files.len() < MAX_DIRECT_FDS {
+            if data_files.len() < max_direct_fds {
                 let primary = &plan.planned_dentries[target.primary_plan_idx];
                 let p = target_dir.join(&primary.rel_path_unix);
                 let fd = open_create_nofollow(&p)?;
