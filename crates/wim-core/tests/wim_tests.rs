@@ -18,8 +18,8 @@ use wim_core::security::SecurityTable;
 use wim_core::tagged_items::{parse_old_linux_xattrs, parse_xattrs};
 use wim_core::{
     ApplyOptions, CompressionType, Dentry, ImageMetadata, Inode, MsCompressDecompressor,
-    WimArchive, WimError, WimXml, apply_image, filetime_to_unix_timespec,
-    is_valid_dentry_component_unix, is_valid_dentry_component_windows, verify_archive,
+    WimArchive, WimError, WimXml, filetime_to_unix_timespec, is_valid_dentry_component_unix,
+    is_valid_dentry_component_windows, verify_archive,
 };
 use wim_core::apply::{ApplyPlan, SupportedFeatures, write_sparse_chunks};
 
@@ -551,6 +551,7 @@ fn milestone2_sparse_writer_and_apply_planner() {
 #[cfg(unix)]
 #[test]
 fn milestone3_unix_apply_wimlib_fixtures() {
+    use wim_core::apply_image;
     let fixture_dir = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims");
     if !fixture_dir.exists() {
         return;

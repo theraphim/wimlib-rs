@@ -2,6 +2,8 @@ pub mod plan;
 pub mod sparse;
 #[cfg(unix)]
 pub mod unix;
+#[cfg(windows)]
+pub mod windows;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -139,11 +141,23 @@ pub fn apply_image(
         )
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::apply_windows(
+            archive,
+            image_index,
+            &metadata,
+            metadata_time,
+            target_dir,
+            options,
+        )
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (target_dir, metadata, metadata_time);
         Err(WimError::UnsupportedFeature(
-            "target extraction backend is not implemented yet".into(),
+            "target extraction backend is not implemented for this platform".into(),
         ))
     }
 }
