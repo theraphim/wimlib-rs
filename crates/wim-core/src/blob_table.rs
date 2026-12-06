@@ -46,7 +46,7 @@ pub struct NonSolidBlobEntry {
 }
 
 /// Parsed WIM/ESD blob inventory grouped into solid resources and standalone non-solid blobs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BlobTable {
     pub solid_resources: Vec<SolidResource>,
     pub non_solid_blobs: Vec<NonSolidBlobEntry>,
@@ -96,8 +96,51 @@ impl BlobTable {
         Self::parse(&raw, source, hdr)
     }
 
+    /// Collects archive byte offsets of solid resource containers referenced by `raw`.
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    pub(crate) fn collect_solid_resource_offsets(raw: &[u8], hdr: &WimHeader) -> Result<Vec<u64>> {
+        if !raw.len().is_multiple_of(BLOB_DESCRIPTOR_DISK_SIZE) {
+            return Err(WimError::InvalidBlobTable(
+                "blob table size is not a multiple of 50 bytes",
+            ));
+        }
+        let num_entries = raw.len() / BLOB_DESCRIPTOR_DISK_SIZE;
+        let mut offsets = Vec::new();
+        let mut i = 0usize;
+        while i < num_entries {
+            let entry_slice = &raw[i * BLOB_DESCRIPTOR_DISK_SIZE..(i + 1) * BLOB_DESCRIPTOR_DISK_SIZE];
+            let mut reshdr = ResourceHeader::parse(entry_slice[0..24].try_into().unwrap());
+            if hdr.version == WIM_VERSION_DEFAULT {
+                reshdr.flags &= !WIM_RESHDR_FLAG_SOLID;
+            }
+            if reshdr.is_solid() {
+                if hdr.is_pipable {
+                    return Err(WimError::InvalidBlobTable(
+                        "solid resources are unsupported in pipable WIMs",
+                    ));
+                }
+                if reshdr.uncompressed_size == SOLID_RESOURCE_MAGIC_NUMBER {
+                    offsets.push(reshdr.offset_in_wim);
+                }
+            }
+            i += 1;
+        }
+        Ok(offsets)
+    }
+
     fn parse(raw: &[u8], source: &dyn ReadAt, hdr: &WimHeader) -> Result<Self> {
-        if raw.len() % BLOB_DESCRIPTOR_DISK_SIZE != 0 {
+        Self::parse_with(raw, hdr, |offset| {
+            let mut alt_hdr = [0u8; ALT_CHUNK_TABLE_HEADER_SIZE];
+            source.read_exact_at(offset, &mut alt_hdr)?;
+            Ok(alt_hdr)
+        })
+    }
+
+    pub(crate) fn parse_with<F>(raw: &[u8], hdr: &WimHeader, mut load_alt_hdr: F) -> Result<Self>
+    where
+        F: FnMut(u64) -> Result<[u8; ALT_CHUNK_TABLE_HEADER_SIZE]>,
+    {
+        if !raw.len().is_multiple_of(BLOB_DESCRIPTOR_DISK_SIZE) {
             return Err(WimError::InvalidBlobTable(
                 "blob table size is not a multiple of 50 bytes",
             ));
@@ -140,7 +183,13 @@ impl BlobTable {
                     let s = &raw[idx * BLOB_DESCRIPTOR_DISK_SIZE..(idx + 1) * BLOB_DESCRIPTOR_DISK_SIZE];
                     let r = ResourceHeader::parse(s[0..24].try_into().unwrap());
                     if r.uncompressed_size == SOLID_RESOURCE_MAGIC_NUMBER {
-                        let spec = load_solid_resource_spec(source, &r, hdr.is_pipable)?;
+                        if hdr.is_pipable {
+                            return Err(WimError::InvalidBlobTable(
+                                "solid resources are unsupported in pipable WIMs",
+                            ));
+                        }
+                        let alt_hdr = load_alt_hdr(r.offset_in_wim)?;
+                        let spec = parse_solid_resource_spec(&alt_hdr, &r)?;
                         let id = solid_resources.len();
                         solid_resources.push(SolidResource {
                             id,
@@ -288,18 +337,10 @@ impl BlobTable {
     }
 }
 
-fn load_solid_resource_spec(
-    source: &dyn ReadAt,
+fn parse_solid_resource_spec(
+    alt_hdr: &[u8; ALT_CHUNK_TABLE_HEADER_SIZE],
     reshdr: &ResourceHeader,
-    is_pipable: bool,
 ) -> Result<ResourceSpec> {
-    if is_pipable {
-        return Err(WimError::InvalidBlobTable(
-            "solid resources are unsupported in pipable WIMs",
-        ));
-    }
-    let mut alt_hdr = [0u8; ALT_CHUNK_TABLE_HEADER_SIZE];
-    source.read_exact_at(reshdr.offset_in_wim, &mut alt_hdr)?;
     let res_usize = u64::from_le_bytes(alt_hdr[0..8].try_into().unwrap());
     let chunk_size = u32::from_le_bytes(alt_hdr[8..12].try_into().unwrap());
     let compression_raw = u32::from_le_bytes(alt_hdr[12..16].try_into().unwrap());

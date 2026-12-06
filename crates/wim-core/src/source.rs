@@ -1,8 +1,55 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+
+use crossbeam_channel as chan;
 
 use crate::error::{Result, WimError};
+
+/// Ordered stream of prefetched byte ranges with optional backpressure and cancellation hooks.
+pub struct RangePrefetcher {
+    rx: chan::Receiver<Result<Vec<u8>>>,
+    on_consume: Option<Box<dyn Fn() + Send + Sync>>,
+    on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl RangePrefetcher {
+    /// Creates a new prefetcher backed by `rx` and optional consume/cancel callbacks.
+    pub fn new(
+        rx: chan::Receiver<Result<Vec<u8>>>,
+        on_consume: Option<Box<dyn Fn() + Send + Sync>>,
+        on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self {
+            rx,
+            on_consume,
+            on_cancel,
+        }
+    }
+
+    /// Returns a cloneable callback that cancels in-flight prefetching early.
+    pub fn cancel_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.on_cancel.clone()
+    }
+
+    /// Receives the next prefetched byte range in order and releases one prefetch credit.
+    pub fn next(&self) -> Option<Result<Vec<u8>>> {
+        let item = self.rx.recv().ok()?;
+        if let Some(cb) = &self.on_consume {
+            cb();
+        }
+        Some(item)
+    }
+}
+
+impl Drop for RangePrefetcher {
+    fn drop(&mut self) {
+        if let Some(cb) = &self.on_cancel {
+            cb();
+        }
+    }
+}
 
 /// Random-access byte source backing a WIM/ESD archive (local file, SMB file, HTTP Range reader, etc.).
 pub trait ReadAt: Send + Sync {
@@ -15,6 +62,15 @@ pub trait ReadAt: Send + Sync {
     /// Returns `true` if the source has zero length.
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Optional pipelined range prefetcher yielding chunks in `ranges` order.
+    fn prefetch_ranges(
+        &self,
+        _ranges: Vec<(u64, usize)>,
+        _prefetch_window: usize,
+    ) -> Option<RangePrefetcher> {
+        None
     }
 }
 

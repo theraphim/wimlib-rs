@@ -8,6 +8,8 @@ pub mod windows;
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::WimArchive;
@@ -153,9 +155,24 @@ pub fn apply_image(
     target_dir: impl AsRef<Path>,
     options: &ApplyOptions,
 ) -> Result<ApplyStats> {
+    apply_image_with_cancel(archive, image_index, target_dir, options, None)
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code))]
+pub(crate) fn apply_image_with_cancel(
+    archive: &WimArchive,
+    image_index: u32,
+    target_dir: impl AsRef<Path>,
+    options: &ApplyOptions,
+    external_cancel: Option<Arc<AtomicBool>>,
+) -> Result<ApplyStats> {
     options.validate()?;
     let target_dir = target_dir.as_ref();
-    let mut reporter = ProgressReporter::new(options.progress.clone(), options.progress_interval);
+    let mut reporter = ProgressReporter::with_cancel(
+        options.progress.clone(),
+        options.progress_interval,
+        external_cancel,
+    );
     reporter.emit_phase(ApplyPhase::ReadingMetadata)?;
 
     let t_meta = Instant::now();

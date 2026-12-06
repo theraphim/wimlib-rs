@@ -6,16 +6,42 @@ version.workspace = true
 [features]
 default = ["https"]
 https = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
+async = [
+    "https",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:tokio",
+    "dep:tokio-util",
+]
 
 [dependencies]
+bytes = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
+futures-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 ms-compress.workspace = true
 quick-xml.workspace = true
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 sha1.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server", "server-auto"] }
+tokio = { workspace = true, features = ["macros"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

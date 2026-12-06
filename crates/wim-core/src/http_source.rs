@@ -261,32 +261,57 @@ impl ServerCertVerifier for InsecureCertVerifier {
 }
 
 #[cfg(feature = "https")]
-fn build_tls_config(insecure: bool) -> Result<Arc<ClientConfig>> {
+pub(crate) fn build_tls_client_config(insecure: bool) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    if insecure {
+    let cfg = if insecure {
         let schemes = provider.signature_verification_algorithms.supported_schemes();
-        let cfg = ClientConfig::builder_with_provider(provider)
+        ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| WimError::Apply(format!("TLS config error: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier { schemes }))
-            .with_no_client_auth();
-        return Ok(Arc::new(cfg));
-    }
+            .with_no_client_auth()
+    } else {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = root_store.add(cert);
+        }
 
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = root_store.add(cert);
-    }
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| WimError::Apply(format!("TLS config error: {e}")))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    Ok(cfg)
+}
 
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| WimError::Apply(format!("TLS config error: {e}")))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
+#[cfg(feature = "https")]
+fn build_tls_config(insecure: bool) -> Result<Arc<ClientConfig>> {
+    Ok(Arc::new(build_tls_client_config(insecure)?))
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code))]
+pub(crate) fn parse_content_range_header(val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .or_else(|| trimmed.get(0..6).filter(|p| p.eq_ignore_ascii_case("bytes ")).map(|_| &trimmed[6..]))?;
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    if total_part.trim() == "*" {
+        return None;
+    }
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
 }
 
 enum TransportStream {

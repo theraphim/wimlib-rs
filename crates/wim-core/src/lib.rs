@@ -72,11 +72,19 @@ impl WimArchive {
     pub fn open(source: Arc<dyn ReadAt>) -> Result<Self> {
         let header = WimHeader::read_from(source.as_ref())?;
         let blob_table = BlobTable::read_from(source.as_ref(), &header)?;
-        Ok(Self {
+        Ok(Self::from_parts(source, header, blob_table))
+    }
+
+    pub(crate) fn from_parts(
+        source: Arc<dyn ReadAt>,
+        header: WimHeader,
+        blob_table: BlobTable,
+    ) -> Self {
+        Self {
             source,
             header,
             blob_table,
-        })
+        }
     }
 
     pub fn source(&self) -> &dyn ReadAt {

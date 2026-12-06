@@ -11,8 +11,8 @@ use crate::header::{ResourceHeader, WIM_RESHDR_FLAG_COMPRESSED};
 use crate::source::ReadAt;
 
 /// Threshold above which non-solid resources read chunk-by-chunk instead of coalescing into one read.
-const COALESCE_NON_SOLID_MAX_BYTES: u64 = 16 * 1024 * 1024;
-const PLAIN_STREAM_BUF_SIZE: usize = 4 * 1024 * 1024;
+pub(crate) const COALESCE_NON_SOLID_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const PLAIN_STREAM_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 /// Normalized descriptor of a compressed or uncompressed WIM resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,10 +90,10 @@ pub struct ResourceReadMetrics {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ChunkSpan {
-    file_offset: u64,
-    csize: usize,
-    usize_: usize,
+pub(crate) struct ChunkSpan {
+    pub(crate) file_offset: u64,
+    pub(crate) csize: usize,
+    pub(crate) usize_: usize,
 }
 
 /// Reads an entire non-solid resource (compressed or uncompressed) into a newly allocated `Vec<u8>`.
@@ -595,6 +595,10 @@ where
 
     let chunk_size_usize = spec.chunk_size as usize;
     let worker_count = threads.max(1).min(needed_indices.len());
+    let needed_ranges: Vec<(u64, usize)> = needed_indices
+        .iter()
+        .map(|&idx| (spans[idx].file_offset, spans[idx].csize))
+        .collect();
 
     if worker_count == 1 || needed_indices.len() == 1 {
         let mut metrics = ResourceReadMetrics {
@@ -605,11 +609,37 @@ where
         let mut decompressor = MsCompressDecompressor::new();
         let mut ubuf = vec![0u8; chunk_size_usize];
         let mut cbuf = Vec::new();
+        let prefetcher = if needed_indices.len() > 1 {
+            source.prefetch_ranges(needed_ranges, max_in_flight.unwrap_or(4).max(1))
+        } else {
+            None
+        };
 
         for &idx in &needed_indices {
             let span = spans[idx];
             ubuf.resize(span.usize_, 0);
-            if span.csize == span.usize_ {
+            if let Some(pf) = &prefetcher {
+                let t0 = Instant::now();
+                let chunk_bytes = pf.next().ok_or(WimError::UnexpectedEof)??;
+                metrics.read_time += t0.elapsed();
+                if chunk_bytes.len() != span.csize {
+                    return Err(WimError::UnexpectedEof);
+                }
+                if span.csize == span.usize_ {
+                    ubuf.copy_from_slice(&chunk_bytes);
+                    metrics.uncompressed_chunks += 1;
+                } else {
+                    let td = Instant::now();
+                    decompressor.decompress(
+                        spec.compression_type,
+                        spec.chunk_size,
+                        &chunk_bytes,
+                        &mut ubuf,
+                    )?;
+                    metrics.decompress_time += td.elapsed();
+                    metrics.chunks_decoded += 1;
+                }
+            } else if span.csize == span.usize_ {
                 let t0 = Instant::now();
                 source.read_exact_at(span.file_offset, &mut ubuf)?;
                 metrics.read_time += t0.elapsed();
@@ -635,6 +665,8 @@ where
     let in_flight = (worker_count + 1)
         .min(needed_indices.len())
         .min(max_in_flight.unwrap_or(usize::MAX).max(1));
+    let prefetcher = source.prefetch_ranges(needed_ranges, in_flight);
+    let cancel_prefetch = prefetcher.as_ref().and_then(|p| p.cancel_handle());
     let (free_buf_tx, free_buf_rx) = chan::unbounded::<Vec<u8>>();
     for _ in 0..in_flight {
         let _ = free_buf_tx.send(vec![0u8; chunk_size_usize]);
@@ -682,7 +714,33 @@ where
 
                 let span = spans_ref[chunk_idx];
                 ubuf.resize(span.usize_, 0);
-                let cbuf = if span.csize == span.usize_ {
+                let cbuf = if let Some(pf) = &prefetcher {
+                    let t0 = Instant::now();
+                    let next_res = match pf.next() {
+                        Some(r) => r,
+                        None => Err(WimError::UnexpectedEof),
+                    };
+                    let chunk_bytes = match next_res {
+                        Ok(b) if b.len() == span.csize => b,
+                        Ok(_) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            let _ = reader_done_tx.send(Err(WimError::UnexpectedEof));
+                            return Ok((total_read_time, total_bytes_read));
+                        }
+                        Err(e) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            let _ = reader_done_tx.send(Err(e));
+                            return Ok((total_read_time, total_bytes_read));
+                        }
+                    };
+                    total_read_time += t0.elapsed();
+                    if span.csize == span.usize_ {
+                        ubuf.copy_from_slice(&chunk_bytes);
+                        Vec::new()
+                    } else {
+                        chunk_bytes
+                    }
+                } else if span.csize == span.usize_ {
                     let t0 = Instant::now();
                     if let Err(e) = source.read_exact_at(span.file_offset, &mut ubuf) {
                         abort_ref.store(true, Ordering::Relaxed);
@@ -812,6 +870,9 @@ where
                             on_chunk(ready.chunk_idx as u64, chunk_uoffs[ready.chunk_idx], &ready.ubuf)
                         {
                             abort.store(true, Ordering::Relaxed);
+                            if let Some(cancel) = &cancel_prefetch {
+                                cancel();
+                            }
                             consumer_err = Some(e);
                             break 'consume;
                         }
@@ -821,6 +882,9 @@ where
                 }
                 Ok(Err(e)) => {
                     abort.store(true, Ordering::Relaxed);
+                    if let Some(cancel) = &cancel_prefetch {
+                        cancel();
+                    }
                     consumer_err = Some(e);
                     break;
                 }
@@ -853,7 +917,7 @@ where
     Ok(metrics)
 }
 
-fn parse_non_solid_chunk_table(
+pub(crate) fn parse_non_solid_chunk_table(
     table_bytes: &[u8],
     entry_size: usize,
     num_chunks: usize,
@@ -890,7 +954,7 @@ fn parse_non_solid_chunk_table(
     Ok(spans)
 }
 
-fn read_chunk_entry(table_bytes: &[u8], idx: usize, entry_size: usize) -> u64 {
+pub(crate) fn read_chunk_entry(table_bytes: &[u8], idx: usize, entry_size: usize) -> u64 {
     let off = idx * entry_size;
     if entry_size == 4 {
         u32::from_le_bytes(table_bytes[off..off + 4].try_into().unwrap()) as u64
@@ -899,7 +963,7 @@ fn read_chunk_entry(table_bytes: &[u8], idx: usize, entry_size: usize) -> u64 {
     }
 }
 
-fn chunk_uncompressed_size(chunk_idx: u64, num_chunks: u64, res_usize: u64, chunk_size: u32) -> usize {
+pub(crate) fn chunk_uncompressed_size(chunk_idx: u64, num_chunks: u64, res_usize: u64, chunk_size: u32) -> usize {
     let cs = chunk_size as u64;
     if chunk_idx + 1 == num_chunks {
         let rem = res_usize & (cs - 1);

@@ -120,8 +120,25 @@ impl ApplyPlan {
         features: SupportedFeatures,
         options: &ApplyOptions,
     ) -> Result<Self> {
+        Self::build_from_parts(
+            archive.header.flags,
+            &archive.blob_table,
+            metadata,
+            features,
+            options,
+        )
+    }
+
+    /// Plans image extraction directly from `header_flags` and `blob_table`.
+    pub fn build_from_parts(
+        header_flags: u32,
+        blob_table: &crate::blob_table::BlobTable,
+        metadata: &ImageMetadata,
+        features: SupportedFeatures,
+        options: &ApplyOptions,
+    ) -> Result<Self> {
         let effective_rpfix =
-            options.rpfix.unwrap_or((archive.header.flags & WIM_HDR_FLAG_RP_FIX) != 0);
+            options.rpfix.unwrap_or((header_flags & WIM_HDR_FLAG_RP_FIX) != 0);
 
         let mut warnings = ApplyWarnings::default();
         if options.preserve_timestamps && !features.timestamps {
@@ -299,7 +316,7 @@ impl ApplyPlan {
                         }
                     } else {
                         push_blob_target(
-                            archive,
+                            blob_table,
                             efs.hash,
                             StreamTarget {
                                 inode_idx,
@@ -326,7 +343,7 @@ impl ApplyPlan {
                     match inode.reparse_stream() {
                         Some(rp) if rp.hash != [0u8; 20] => {
                             push_blob_target(
-                                archive,
+                                blob_table,
                                 rp.hash,
                                 StreamTarget {
                                     inode_idx,
@@ -358,7 +375,7 @@ impl ApplyPlan {
                 match inode.unnamed_data_stream() {
                     Some(st) if st.hash != [0u8; 20] => {
                         push_blob_target(
-                            archive,
+                            blob_table,
                             st.hash,
                             StreamTarget {
                                 inode_idx,
@@ -388,7 +405,7 @@ impl ApplyPlan {
                     empty_ads.push((primary_plan_idx, stream_name));
                 } else {
                     push_blob_target(
-                        archive,
+                        blob_table,
                         st.hash,
                         StreamTarget {
                             inode_idx,
@@ -405,7 +422,7 @@ impl ApplyPlan {
 
         let mut non_solid_jobs = Vec::with_capacity(non_solid_targets.len());
         for (blob_idx, targets) in non_solid_targets {
-            let entry = &archive.blob_table.non_solid_blobs[blob_idx];
+            let entry = &blob_table.non_solid_blobs[blob_idx];
             non_solid_jobs.push(NonSolidJob {
                 blob_idx,
                 spec: entry.spec,
@@ -417,7 +434,7 @@ impl ApplyPlan {
 
         let mut per_solid_blobs: BTreeMap<usize, Vec<SolidBlobJob>> = BTreeMap::new();
         for ((resource_id, blob_idx), targets) in solid_targets {
-            let sres = &archive.blob_table.solid_resources[resource_id];
+            let sres = &blob_table.solid_resources[resource_id];
             let entry = &sres.blobs[blob_idx];
             per_solid_blobs
                 .entry(resource_id)
@@ -433,7 +450,7 @@ impl ApplyPlan {
 
         let mut solid_resources = Vec::with_capacity(per_solid_blobs.len());
         for (resource_id, mut blobs) in per_solid_blobs {
-            let spec = archive.blob_table.solid_resources[resource_id].spec;
+            let spec = blob_table.solid_resources[resource_id].spec;
             blobs.sort_by_key(|b| (b.offset_in_res, b.size, b.blob_idx));
             let num_chunks = spec.num_chunks() as usize;
             let mut needed_chunks = vec![false; num_chunks];
@@ -550,13 +567,13 @@ fn collect_valid_children(
 }
 
 fn push_blob_target(
-    archive: &WimArchive,
+    blob_table: &crate::blob_table::BlobTable,
     hash: [u8; 20],
     target: StreamTarget,
     non_solid: &mut HashMap<usize, Vec<StreamTarget>>,
     solid: &mut BTreeMap<(usize, usize), Vec<StreamTarget>>,
 ) -> Result<()> {
-    let Some(bref) = archive.blob_table.lookup_by_hash(&hash) else {
+    let Some(bref) = blob_table.lookup_by_hash(&hash) else {
         return Err(WimError::BlobNotFound {
             hash,
             context: format!("inode #{}", target.inode_idx),

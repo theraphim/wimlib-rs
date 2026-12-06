@@ -43,6 +43,29 @@ pub struct ApplyProgress {
     pub unique_bytes_total: u64,
 }
 
+impl Default for ApplyProgress {
+    fn default() -> Self {
+        Self {
+            phase: ApplyPhase::ReadingMetadata,
+            dirs_created: 0,
+            dirs_total: 0,
+            files_extracted: 0,
+            files_total: 0,
+            bytes_written: 0,
+            bytes_total: 0,
+            unique_bytes_read: 0,
+            unique_bytes_total: 0,
+        }
+    }
+}
+
+impl ApplyProgress {
+    /// Returns an initial zeroed progress snapshot in [`ApplyPhase::ReadingMetadata`].
+    pub fn initial() -> Self {
+        Self::default()
+    }
+}
+
 /// Action returned by [`ProgressCallback`] to continue or abort extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressAction {
@@ -59,6 +82,7 @@ pub(crate) struct ProgressReporter {
     start: Instant,
     last_emit_ns: AtomicU64,
     cancelled: AtomicBool,
+    external_cancel: Option<Arc<AtomicBool>>,
     emit_lock: Mutex<()>,
     dirs_total: u64,
     files_total: u64,
@@ -71,7 +95,16 @@ pub(crate) struct ProgressReporter {
 }
 
 impl ProgressReporter {
+    #[allow(dead_code)]
     pub(crate) fn new(callback: Option<ProgressCallback>, interval: Duration) -> Self {
+        Self::with_cancel(callback, interval, None)
+    }
+
+    pub(crate) fn with_cancel(
+        callback: Option<ProgressCallback>,
+        interval: Duration,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let interval_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
         Self {
             callback,
@@ -79,6 +112,7 @@ impl ProgressReporter {
             start: Instant::now(),
             last_emit_ns: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            external_cancel,
             emit_lock: Mutex::new(()),
             dirs_total: 0,
             files_total: 0,
@@ -107,6 +141,10 @@ impl ProgressReporter {
     #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+            || self
+                .external_cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     #[inline]

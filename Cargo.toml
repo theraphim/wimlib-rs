@@ -11,14 +11,24 @@ version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+indicatif = "0.17"
 ms-compress = { version = "0.2", default-features = false, features = ["std", "xpress", "lzx", "lzms"] }
 quick-xml = { version = "0.37", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha1 = "0.11"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "sync", "fs"] }
+tokio-util = { version = "0.7", default-features = false }
 webpki-roots = "0.26"
 
 [profile.release]

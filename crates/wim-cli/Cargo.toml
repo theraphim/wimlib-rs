@@ -10,4 +10,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-wim-core = { path = "../wim-core" }
+indicatif.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tokio-util.workspace = true
+wim-core = { path = "../wim-core", features = ["async"] }
