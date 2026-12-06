@@ -6,12 +6,21 @@ use wim_core::header::{
     WIM_MAGIC, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimHeader,
 };
 use wim_core::reparse::{
-    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, complete_reparse_point,
-    parse_link_reparse_data,
+    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LinkReparseTarget, complete_reparse_point,
+    encode_link_reparse_data, fix_windows_link_reparse_data, parse_link_reparse_data,
+    reparse_link_to_posix_target,
+};
+use wim_core::resource::{
+    ResourceSpec, read_resource_to_vec, stream_non_solid_resource_with, stream_solid_resource,
+    stream_solid_resource_filtered,
 };
 use wim_core::security::SecurityTable;
-use wim_core::tagged_items::parse_xattrs;
-use wim_core::{CompressionType, WimArchive, WimError, WimXml, verify_archive};
+use wim_core::tagged_items::{parse_old_linux_xattrs, parse_xattrs};
+use wim_core::{
+    CompressionType, MsCompressDecompressor, WimArchive, WimError, WimXml,
+    filetime_to_unix_timespec, is_valid_dentry_component_unix, is_valid_dentry_component_windows,
+    verify_archive,
+};
 
 #[test]
 fn resource_header_unpacks_56bit_size_and_flags() {
@@ -217,4 +226,159 @@ fn wimlib_fixture_wims_verify_and_parse_metadata() {
         let res = WimArchive::open_file(&path).and_then(|a| verify_archive(&a, 1));
         assert!(res.is_err(), "{bad} unexpectedly verified without error");
     }
+}
+
+#[test]
+fn milestone1_apply_helpers_and_filtered_streams() {
+    // 1. Old Linux xattrs parser & real fixture validation.
+    let mut old_raw = Vec::new();
+    old_raw.extend_from_slice(&8u16.to_le_bytes()); // name_len
+    old_raw.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    old_raw.extend_from_slice(&3u32.to_le_bytes()); // value_len
+    old_raw.extend_from_slice(b"user.foo");
+    old_raw.extend_from_slice(b"bar");
+    old_raw.push(0); // align 8+8+3=19 -> 20
+    let old_parsed = parse_old_linux_xattrs(&old_raw).unwrap();
+    assert_eq!(old_parsed.len(), 1);
+    assert_eq!(old_parsed[0].name, b"user.foo");
+    assert_eq!(old_parsed[0].value, b"bar");
+
+    let fixture_old = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims/linux_xattrs_old.wim");
+    if fixture_old.exists() {
+        let wim = WimArchive::open_file(fixture_old).unwrap();
+        let meta = wim.read_image_metadata(1).unwrap();
+        let mut total_xattrs = 0usize;
+        for inode in &meta.inodes {
+            total_xattrs += inode.linux_xattrs().unwrap().len();
+        }
+        assert!(total_xattrs > 0, "expected linux xattrs in linux_xattrs_old.wim");
+    }
+
+    // 2. FILETIME conversion (0 -> None, Unix epoch -> (0,0), sub-second, pre-1970).
+    assert_eq!(filetime_to_unix_timespec(0), None);
+    assert_eq!(filetime_to_unix_timespec(116_444_736_000_000_000), Some((0, 0)));
+    assert_eq!(
+        filetime_to_unix_timespec(116_444_736_000_000_000 + 12_345_678),
+        Some((1, 234_567_800))
+    );
+    assert_eq!(
+        filetime_to_unix_timespec(116_444_736_000_000_000 - 1),
+        Some((-1, 999_999_900))
+    );
+
+    // 3. Component validation.
+    assert!(is_valid_dentry_component_unix(&"foo:bar".encode_utf16().collect::<Vec<_>>()));
+    assert!(!is_valid_dentry_component_unix(&"a/b".encode_utf16().collect::<Vec<_>>()));
+    assert!(!is_valid_dentry_component_windows(&"foo:bar".encode_utf16().collect::<Vec<_>>()));
+    assert!(!is_valid_dentry_component_windows(&"a\\b".encode_utf16().collect::<Vec<_>>()));
+
+    // 4. Reparse encode, RP_FIX Windows rewrite, and POSIX target translation.
+    let target = LinkReparseTarget {
+        substitute_name: "\\??\\C:\\Users\\Public".encode_utf16().collect(),
+        print_name: "C:\\Users\\Public".encode_utf16().collect(),
+        is_relative: false,
+    };
+    let encoded = encode_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &target).unwrap();
+    let nt_root: Vec<u16> = "\\??\\D:\\".encode_utf16().collect();
+    let fixed = fix_windows_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &encoded, &nt_root)
+        .unwrap()
+        .unwrap();
+    let fixed_parsed = parse_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &fixed).unwrap();
+    assert_eq!(
+        fixed_parsed.substitute_name,
+        "\\??\\D:\\Users\\Public".encode_utf16().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fixed_parsed.print_name,
+        "D:\\Users\\Public".encode_utf16().collect::<Vec<_>>()
+    );
+
+    assert_eq!(
+        reparse_link_to_posix_target(IO_REPARSE_TAG_MOUNT_POINT, &encoded, None, false),
+        Some(b"/Users/Public".to_vec())
+    );
+    assert_eq!(
+        reparse_link_to_posix_target(
+            IO_REPARSE_TAG_MOUNT_POINT,
+            &encoded,
+            Some(b"/mnt/win"),
+            false
+        ),
+        Some(b"/mnt/win/Users/Public".to_vec())
+    );
+    let rel = LinkReparseTarget {
+        substitute_name: "..\\WinSxS\\amd64".encode_utf16().collect(),
+        print_name: "..\\WinSxS\\amd64".encode_utf16().collect(),
+        is_relative: true,
+    };
+    let rel_enc = encode_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &rel).unwrap();
+    assert_eq!(
+        reparse_link_to_posix_target(IO_REPARSE_TAG_SYMLINK, &rel_enc, Some(b"/mnt/win"), false),
+        Some(b"../WinSxS/amd64".to_vec())
+    );
+
+    // 5. Streaming non-solid matches read_resource_to_vec on plain data >4 MiB.
+    let plain_data: Vec<u8> = (0..(5 * 1024 * 1024 + 123))
+        .map(|i| (i * 31) as u8)
+        .collect();
+    let spec = ResourceSpec {
+        offset_in_wim: 0,
+        size_in_wim: plain_data.len() as u64,
+        uncompressed_size: plain_data.len() as u64,
+        compression_type: CompressionType::None,
+        chunk_size: 0,
+        is_solid: false,
+        is_pipable: false,
+    };
+    let full = read_resource_to_vec(&plain_data, &spec).unwrap();
+    let mut streamed = vec![0u8; plain_data.len()];
+    let mut dec = MsCompressDecompressor::new();
+    stream_non_solid_resource_with(&plain_data, &spec, &mut dec, |off, chunk| {
+        let start = off as usize;
+        streamed[start..start + chunk.len()].copy_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(streamed, full);
+
+    // 6. Filtered solid streaming matches full solid streaming on selected chunks (uses boot-solid.esd if present, else synthetic solid resource).
+    let mut solid_buf = Vec::new();
+    solid_buf.extend_from_slice(&[0u8; 16]); // 16B alt header placeholder
+    solid_buf.extend_from_slice(&4u32.to_le_bytes()); // chunk 0 csize = 4 (uncompressed)
+    solid_buf.extend_from_slice(&4u32.to_le_bytes()); // chunk 1 csize = 4
+    solid_buf.extend_from_slice(&4u32.to_le_bytes()); // chunk 2 csize = 4
+    solid_buf.extend_from_slice(b"AAAA");
+    solid_buf.extend_from_slice(b"BBBB");
+    solid_buf.extend_from_slice(b"CCCC");
+    let solid_spec = ResourceSpec {
+        offset_in_wim: 0,
+        size_in_wim: solid_buf.len() as u64,
+        uncompressed_size: 12,
+        compression_type: CompressionType::Lzms,
+        chunk_size: 4,
+        is_solid: true,
+        is_pipable: false,
+    };
+    let mut all_chunks = Vec::new();
+    stream_solid_resource(&solid_buf, &solid_spec, 2, |idx, uoff, data| {
+        all_chunks.push((idx, uoff, data.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(all_chunks.len(), 3);
+
+    let mut filtered_chunks = Vec::new();
+    stream_solid_resource_filtered(
+        &solid_buf,
+        &solid_spec,
+        2,
+        Some(2),
+        Some(&[false, true, false]),
+        |idx, uoff, data| {
+            filtered_chunks.push((idx, uoff, data.to_vec()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered_chunks, vec![(1, 4, b"BBBB".to_vec())]);
 }

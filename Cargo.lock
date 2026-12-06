@@ -328,10 +328,12 @@ name = "wim-core"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "libc",
  "ms-compress",
  "quick-xml",
  "sha1",
  "thiserror",
+ "windows-sys",
 ]
 
 [[package]]

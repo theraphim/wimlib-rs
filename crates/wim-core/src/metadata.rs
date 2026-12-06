@@ -3,10 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::error::{Result, WimError};
+use crate::reparse::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
 use crate::security::{NO_SECURITY_ID, SecurityTable};
 use crate::tagged_items::{
-    ObjectId, TAG_OBJECT_ID, TAG_WIMLIB_UNIX_DATA, TAG_XATTRS, TaggedItem, UnixData, XattrEntry,
-    parse_object_id, parse_tagged_items, parse_unix_data, parse_xattrs,
+    ObjectId, TAG_OBJECT_ID, TAG_WIMLIB_LINUX_XATTRS, TAG_WIMLIB_UNIX_DATA, TAG_XATTRS,
+    TaggedItem, UnixData, XattrEntry, parse_object_id, parse_old_linux_xattrs, parse_tagged_items,
+    parse_unix_data, parse_xattrs,
 };
 
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -88,6 +90,55 @@ impl Inode {
 
     pub fn is_encrypted(&self) -> bool {
         (self.attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0
+    }
+
+    /// Returns `true` if `FILE_ATTRIBUTE_DIRECTORY` is set (including directory junctions/symlinks).
+    pub fn has_directory_attr(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+
+    /// Returns `true` for symlink or mount-point (junction) reparse points.
+    pub fn is_symlink_or_junction(&self) -> bool {
+        self.is_reparse_point()
+            && matches!(
+                self.reparse_tag,
+                IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+            )
+    }
+
+    pub fn is_sparse(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_COMPRESSED) != 0
+    }
+
+    pub fn reparse_stream(&self) -> Option<&StreamEntry> {
+        self.streams
+            .iter()
+            .find(|s| s.name.is_none() && s.stream_type == StreamType::ReparsePoint)
+    }
+
+    pub fn efs_stream(&self) -> Option<&StreamEntry> {
+        self.streams
+            .iter()
+            .find(|s| s.name.is_none() && s.stream_type == StreamType::EfsRpcRawData)
+    }
+
+    /// Returns Linux extended attributes, preferring `TAG_XATTRS` and falling back to `TAG_WIMLIB_LINUX_XATTRS`.
+    pub fn linux_xattrs(&self) -> Result<Vec<XattrEntry>> {
+        if let Some(item) = self.tagged_items.iter().find(|item| item.tag == TAG_XATTRS && item.data.len() >= 6) {
+            return parse_xattrs(&item.data);
+        }
+        if let Some(item) = self
+            .tagged_items
+            .iter()
+            .find(|item| item.tag == TAG_WIMLIB_LINUX_XATTRS && item.data.len() >= 12)
+        {
+            return parse_old_linux_xattrs(&item.data);
+        }
+        Ok(Vec::new())
     }
 
     /// Returns the primary unnamed stream matching wimlib's `iterate_dir_tree` priority.
@@ -673,6 +724,40 @@ fn push_utf16_display(units: &[u16], out: &mut String) {
     for r in char::decode_utf16(units.iter().copied()) {
         out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
+}
+
+/// Converts a Windows FILETIME (100-ns intervals since 1601-01-01 UTC) to Unix `(secs, nsec)`.
+///
+/// Returns `None` when `ft == 0` (timestamp unset).
+pub fn filetime_to_unix_timespec(ft: u64) -> Option<(i64, i64)> {
+    const TICKS_PER_SEC: i128 = 10_000_000;
+    const EPOCH_DIFF_TICKS: i128 = 116_444_736_000_000_000;
+    if ft == 0 {
+        return None;
+    }
+    let ticks = (ft as i128) - EPOCH_DIFF_TICKS;
+    let secs = ticks.div_euclid(TICKS_PER_SEC) as i64;
+    let nsec = (ticks.rem_euclid(TICKS_PER_SEC) * 100) as i64;
+    Some((secs, nsec))
+}
+
+/// Returns `true` if `name` is a safe single filename component on Unix.
+pub fn is_valid_dentry_component_unix(name: &[u16]) -> bool {
+    !should_ignore_name(name) && !name.contains(&(b'/' as u16))
+}
+
+/// Returns `true` if `name` is a valid filename component on Windows/NTFS.
+pub fn is_valid_dentry_component_windows(name: &[u16]) -> bool {
+    if should_ignore_name(name) {
+        return false;
+    }
+    !name.iter().any(|&u| {
+        u < 0x20
+            || matches!(
+                u as u8,
+                b'\\' | b'/' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+            ) && u < 128
+    })
 }
 
 /// Compares two UTF-16LE filenames using wimlib's exact NTFS `$UpCase` collation order.

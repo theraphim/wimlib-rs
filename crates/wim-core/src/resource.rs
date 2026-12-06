@@ -12,6 +12,7 @@ use crate::source::ReadAt;
 
 /// Threshold above which non-solid resources read chunk-by-chunk instead of coalescing into one read.
 const COALESCE_NON_SOLID_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PLAIN_STREAM_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 /// Normalized descriptor of a compressed or uncompressed WIM resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,17 +236,191 @@ pub fn read_non_solid_resource_with(
     Ok((out, metrics))
 }
 
+/// Streams a non-solid resource chunk-by-chunk, invoking `on_chunk(uncompressed_offset, chunk_bytes)`.
+pub fn stream_non_solid_resource_with<F>(
+    source: &dyn ReadAt,
+    spec: &ResourceSpec,
+    decompressor: &mut dyn Decompressor,
+    mut on_chunk: F,
+) -> Result<ResourceReadMetrics>
+where
+    F: FnMut(u64, &[u8]) -> Result<()>,
+{
+    if spec.is_solid {
+        return Err(WimError::InvalidResource("expected non-solid resource"));
+    }
+    if spec.uncompressed_size == 0 {
+        return Ok(ResourceReadMetrics::default());
+    }
+
+    let mut metrics = ResourceReadMetrics::default();
+    if !spec.is_compressed() {
+        let buf_len = (spec.uncompressed_size.min(PLAIN_STREAM_BUF_SIZE as u64)) as usize;
+        let mut buf = vec![0u8; buf_len];
+        let mut pos = 0u64;
+        while pos < spec.uncompressed_size {
+            let take = ((spec.uncompressed_size - pos).min(buf_len as u64)) as usize;
+            let t0 = Instant::now();
+            source.read_exact_at(spec.offset_in_wim + pos, &mut buf[..take])?;
+            metrics.read_time += t0.elapsed();
+            metrics.compressed_bytes_read += take as u64;
+            metrics.uncompressed_chunks += 1;
+            on_chunk(pos, &buf[..take])?;
+            pos += take as u64;
+        }
+        return Ok(metrics);
+    }
+
+    if spec.is_pipable {
+        return stream_pipable_non_solid_with(source, spec, decompressor, on_chunk);
+    }
+
+    let num_chunks = spec.num_chunks();
+    let entry_size: usize = if spec.uncompressed_size <= u32::MAX as u64 { 4 } else { 8 };
+    let num_entries =
+        usize::try_from(num_chunks - 1).map_err(|_| WimError::InvalidChunk("too many chunks"))?;
+    let chunk_table_size = num_entries
+        .checked_mul(entry_size)
+        .ok_or(WimError::InvalidChunk("chunk table size overflow"))?;
+
+    if spec.size_in_wim < chunk_table_size as u64 {
+        return Err(WimError::InvalidChunk("resource smaller than chunk table"));
+    }
+
+    let mut ubuf = vec![0u8; spec.chunk_size as usize];
+    if spec.size_in_wim <= COALESCE_NON_SOLID_MAX_BYTES {
+        let total_disk = spec.size_in_wim as usize;
+        let mut raw = vec![0u8; total_disk];
+        let t0 = Instant::now();
+        source.read_exact_at(spec.offset_in_wim, &mut raw)?;
+        metrics.read_time += t0.elapsed();
+        metrics.compressed_bytes_read = spec.size_in_wim;
+
+        let (table_bytes, payload) = raw.split_at(chunk_table_size);
+        let spans = parse_non_solid_chunk_table(
+            table_bytes,
+            entry_size,
+            num_chunks as usize,
+            spec.uncompressed_size,
+            spec.chunk_size,
+            0,
+            payload.len() as u64,
+        )?;
+
+        let mut out_pos = 0u64;
+        for span in spans {
+            let start = span.file_offset as usize;
+            let end = start + span.csize;
+            if span.csize == span.usize_ {
+                metrics.uncompressed_chunks += 1;
+                on_chunk(out_pos, &payload[start..end])?;
+            } else {
+                let td = Instant::now();
+                decompressor.decompress(
+                    spec.compression_type,
+                    spec.chunk_size,
+                    &payload[start..end],
+                    &mut ubuf[..span.usize_],
+                )?;
+                metrics.decompress_time += td.elapsed();
+                metrics.chunks_decoded += 1;
+                on_chunk(out_pos, &ubuf[..span.usize_])?;
+            }
+            out_pos += span.usize_ as u64;
+        }
+        return Ok(metrics);
+    }
+
+    let mut table_bytes = vec![0u8; chunk_table_size];
+    if chunk_table_size > 0 {
+        let t0 = Instant::now();
+        source.read_exact_at(spec.offset_in_wim, &mut table_bytes)?;
+        metrics.read_time += t0.elapsed();
+    }
+    let payload_base = spec.offset_in_wim + chunk_table_size as u64;
+    let payload_len = spec.size_in_wim - chunk_table_size as u64;
+    let spans = parse_non_solid_chunk_table(
+        &table_bytes,
+        entry_size,
+        num_chunks as usize,
+        spec.uncompressed_size,
+        spec.chunk_size,
+        payload_base,
+        payload_len,
+    )?;
+
+    let mut cbuf = Vec::new();
+    let mut out_pos = 0u64;
+    for span in spans {
+        let dst = &mut ubuf[..span.usize_];
+        if span.csize == span.usize_ {
+            let t0 = Instant::now();
+            source.read_exact_at(span.file_offset, dst)?;
+            metrics.read_time += t0.elapsed();
+            metrics.uncompressed_chunks += 1;
+        } else {
+            cbuf.resize(span.csize, 0);
+            let t0 = Instant::now();
+            source.read_exact_at(span.file_offset, &mut cbuf)?;
+            metrics.read_time += t0.elapsed();
+
+            let td = Instant::now();
+            decompressor.decompress(spec.compression_type, spec.chunk_size, &cbuf, dst)?;
+            metrics.decompress_time += td.elapsed();
+            metrics.chunks_decoded += 1;
+        }
+        metrics.compressed_bytes_read += span.csize as u64;
+        on_chunk(out_pos, dst)?;
+        out_pos += span.usize_ as u64;
+    }
+    metrics.compressed_bytes_read += chunk_table_size as u64;
+
+    Ok(metrics)
+}
+
 fn read_pipable_non_solid(
     source: &dyn ReadAt,
     spec: &ResourceSpec,
     decompressor: &mut dyn Decompressor,
 ) -> Result<(Vec<u8>, ResourceReadMetrics)> {
+    let total_usize = usize::try_from(spec.uncompressed_size)
+        .map_err(|_| WimError::InvalidResource("resource exceeds address space"))?;
+    let mut out = vec![0u8; total_usize];
+    let metrics = stream_pipable_non_solid_with(source, spec, decompressor, |pos, chunk| {
+        let start = pos as usize;
+        out[start..start + chunk.len()].copy_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((out, metrics))
+}
+
+fn stream_pipable_non_solid_with<F>(
+    source: &dyn ReadAt,
+    spec: &ResourceSpec,
+    decompressor: &mut dyn Decompressor,
+    mut on_chunk: F,
+) -> Result<ResourceReadMetrics>
+where
+    F: FnMut(u64, &[u8]) -> Result<()>,
+{
     // Seekable pipable resources place `pwm_chunk_hdr` (4B) before each chunk and chunk table at the end.
     let num_chunks = spec.num_chunks();
+    let num_chunks_usize =
+        usize::try_from(num_chunks).map_err(|_| WimError::InvalidChunk("too many chunks"))?;
     let entry_size: usize = if spec.uncompressed_size <= u32::MAX as u64 { 4 } else { 8 };
-    let chunk_table_size = (num_chunks as usize - 1) * entry_size;
-    let total_pwm_hdrs = (num_chunks as usize) * 4;
-    if spec.size_in_wim < (chunk_table_size + total_pwm_hdrs) as u64 {
+    let num_entries = num_chunks_usize
+        .checked_sub(1)
+        .ok_or(WimError::InvalidChunk("empty pipable resource"))?;
+    let chunk_table_size = num_entries
+        .checked_mul(entry_size)
+        .ok_or(WimError::InvalidChunk("pipable chunk table overflow"))?;
+    let total_pwm_hdrs = num_chunks_usize
+        .checked_mul(4)
+        .ok_or(WimError::InvalidChunk("pipable chunk header overflow"))?;
+    let min_bytes = (chunk_table_size as u64)
+        .checked_add(total_pwm_hdrs as u64)
+        .ok_or(WimError::InvalidChunk("pipable size overflow"))?;
+    if spec.size_in_wim < min_bytes {
         return Err(WimError::InvalidChunk("pipable resource too small"));
     }
 
@@ -258,33 +433,33 @@ fn read_pipable_non_solid(
         metrics.read_time += t0.elapsed();
     }
 
-    let mut offsets = Vec::with_capacity(num_chunks as usize + 1);
+    let mut offsets = Vec::with_capacity(num_chunks_usize + 1);
     offsets.push(0u64);
-    for idx in 0..(num_chunks as usize - 1) {
+    for idx in 0..num_entries {
         let off = read_chunk_entry(&table_bytes, idx, entry_size);
         offsets.push(off);
     }
-    let payload_without_hdrs = spec.size_in_wim - chunk_table_size as u64 - total_pwm_hdrs as u64;
+    let payload_without_hdrs = spec.size_in_wim - min_bytes;
     offsets.push(payload_without_hdrs);
 
-    let total_usize = usize::try_from(spec.uncompressed_size)
-        .map_err(|_| WimError::InvalidResource("resource exceeds address space"))?;
-    let mut out = vec![0u8; total_usize];
+    let mut ubuf = vec![0u8; spec.chunk_size as usize];
     let mut cbuf = Vec::new();
-    let mut out_pos = 0usize;
+    let mut out_pos = 0u64;
     let mut cur_file_off = spec.offset_in_wim;
 
-    for i in 0..num_chunks as usize {
-        let usize_ = chunk_uncompressed_size(i as u64, num_chunks, spec.uncompressed_size, spec.chunk_size);
+    for i in 0..num_chunks_usize {
+        let usize_ =
+            chunk_uncompressed_size(i as u64, num_chunks, spec.uncompressed_size, spec.chunk_size);
         let csize_u64 = offsets[i + 1]
             .checked_sub(offsets[i])
             .ok_or(WimError::InvalidChunk("non-monotonic pipable chunk offsets"))?;
-        let csize = usize::try_from(csize_u64).map_err(|_| WimError::InvalidChunk("chunk too large"))?;
+        let csize =
+            usize::try_from(csize_u64).map_err(|_| WimError::InvalidChunk("chunk too large"))?;
         if csize == 0 || csize > usize_ {
             return Err(WimError::InvalidChunk("invalid pipable chunk size"));
         }
         cur_file_off += 4; // skip pwm_chunk_hdr
-        let dst = &mut out[out_pos..out_pos + usize_];
+        let dst = &mut ubuf[..usize_];
         if csize == usize_ {
             let t0 = Instant::now();
             source.read_exact_at(cur_file_off, dst)?;
@@ -301,13 +476,14 @@ fn read_pipable_non_solid(
             metrics.decompress_time += td.elapsed();
             metrics.chunks_decoded += 1;
         }
+        on_chunk(out_pos, dst)?;
         metrics.compressed_bytes_read += 4 + csize as u64;
         cur_file_off += csize as u64;
-        out_pos += usize_;
+        out_pos += usize_ as u64;
     }
     metrics.compressed_bytes_read += chunk_table_size as u64;
 
-    Ok((out, metrics))
+    Ok(metrics)
 }
 
 /// Streams every chunk of a solid resource in strict chunk index order `0..num_chunks` to `on_chunk`.
@@ -318,6 +494,21 @@ pub fn stream_solid_resource<F>(
     source: &dyn ReadAt,
     spec: &ResourceSpec,
     threads: usize,
+    on_chunk: F,
+) -> Result<ResourceReadMetrics>
+where
+    F: FnMut(u64, u64, &[u8]) -> Result<()>,
+{
+    stream_solid_resource_filtered(source, spec, threads, None, None, on_chunk)
+}
+
+/// Streams needed chunks of a solid resource in ascending chunk order with an optional memory cap.
+pub fn stream_solid_resource_filtered<F>(
+    source: &dyn ReadAt,
+    spec: &ResourceSpec,
+    threads: usize,
+    max_in_flight: Option<usize>,
+    needed_chunks: Option<&[bool]>,
     mut on_chunk: F,
 ) -> Result<ResourceReadMetrics>
 where
@@ -333,6 +524,13 @@ where
     let num_chunks = spec.num_chunks();
     let num_chunks_usize =
         usize::try_from(num_chunks).map_err(|_| WimError::InvalidChunk("too many solid chunks"))?;
+    if let Some(mask) = needed_chunks {
+        if mask.len() != num_chunks_usize {
+            return Err(WimError::InvalidChunk(
+                "solid chunk filter length mismatch",
+            ));
+        }
+    }
     let chunk_table_bytes_len = num_chunks_usize
         .checked_mul(4)
         .ok_or(WimError::InvalidChunk("solid chunk table overflow"))?;
@@ -352,7 +550,9 @@ where
     let payload_base = spec.offset_in_wim + chunk_table_full_size;
     let payload_limit = payload_base + (spec.size_in_wim - chunk_table_full_size);
     let mut spans = Vec::with_capacity(num_chunks_usize);
+    let mut chunk_uoffs = Vec::with_capacity(num_chunks_usize);
     let mut cur_off = payload_base;
+    let mut cur_uoff = 0u64;
 
     for i in 0..num_chunks_usize {
         let csize = u32::from_le_bytes(raw_table[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
@@ -372,13 +572,31 @@ where
             csize,
             usize_,
         });
+        chunk_uoffs.push(cur_uoff);
         cur_off = next_off;
+        cur_uoff += usize_ as u64;
+    }
+
+    let needed_indices: Vec<usize> = match needed_chunks {
+        Some(mask) => mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &keep)| keep.then_some(i))
+            .collect(),
+        None => (0..num_chunks_usize).collect(),
+    };
+    if needed_indices.is_empty() {
+        return Ok(ResourceReadMetrics {
+            read_time: table_read_time,
+            compressed_bytes_read: chunk_table_full_size,
+            ..Default::default()
+        });
     }
 
     let chunk_size_usize = spec.chunk_size as usize;
-    let worker_count = threads.max(1).min(num_chunks_usize);
+    let worker_count = threads.max(1).min(needed_indices.len());
 
-    if worker_count == 1 || num_chunks_usize == 1 {
+    if worker_count == 1 || needed_indices.len() == 1 {
         let mut metrics = ResourceReadMetrics {
             read_time: table_read_time,
             compressed_bytes_read: chunk_table_full_size,
@@ -387,9 +605,9 @@ where
         let mut decompressor = MsCompressDecompressor::new();
         let mut ubuf = vec![0u8; chunk_size_usize];
         let mut cbuf = Vec::new();
-        let mut chunk_start_uoff = 0u64;
 
-        for (idx, span) in spans.iter().enumerate() {
+        for &idx in &needed_indices {
+            let span = spans[idx];
             ubuf.resize(span.usize_, 0);
             if span.csize == span.usize_ {
                 let t0 = Instant::now();
@@ -408,27 +626,30 @@ where
                 metrics.chunks_decoded += 1;
             }
             metrics.compressed_bytes_read += span.csize as u64;
-            on_chunk(idx as u64, chunk_start_uoff, &ubuf)?;
-            chunk_start_uoff += span.usize_ as u64;
+            on_chunk(idx as u64, chunk_uoffs[idx], &ubuf)?;
         }
         return Ok(metrics);
     }
 
     // Parallel pipeline: bounded in-flight buffer tokens prevent unbounded RAM growth and deadlocks.
-    let in_flight = (worker_count + 1).min(num_chunks_usize);
+    let in_flight = (worker_count + 1)
+        .min(needed_indices.len())
+        .min(max_in_flight.unwrap_or(usize::MAX).max(1));
     let (free_buf_tx, free_buf_rx) = chan::unbounded::<Vec<u8>>();
     for _ in 0..in_flight {
         let _ = free_buf_tx.send(vec![0u8; chunk_size_usize]);
     }
 
     struct WorkItem {
-        idx: usize,
+        order_pos: usize,
+        chunk_idx: usize,
         span: ChunkSpan,
         cbuf: Vec<u8>,
         ubuf: Vec<u8>,
     }
     struct DoneItem {
-        idx: usize,
+        order_pos: usize,
+        chunk_idx: usize,
         ubuf: Vec<u8>,
         decoded: bool,
         uncompressed: bool,
@@ -443,11 +664,12 @@ where
         let reader_done_tx = done_tx.clone();
         let abort_ref = &abort;
         let spans_ref = &spans;
+        let needed_ref = &needed_indices;
         let reader_handle = s.spawn(move || -> Result<(Duration, u64)> {
             let mut total_read_time = table_read_time;
             let mut total_bytes_read = chunk_table_full_size;
 
-            for (idx, &span) in spans_ref.iter().enumerate() {
+            for (order_pos, &chunk_idx) in needed_ref.iter().enumerate() {
                 if abort_ref.load(Ordering::Relaxed) {
                     break;
                 }
@@ -458,6 +680,7 @@ where
                     break;
                 }
 
+                let span = spans_ref[chunk_idx];
                 ubuf.resize(span.usize_, 0);
                 let cbuf = if span.csize == span.usize_ {
                     let t0 = Instant::now();
@@ -483,7 +706,8 @@ where
 
                 if work_tx
                     .send(WorkItem {
-                        idx,
+                        order_pos,
+                        chunk_idx,
                         span,
                         cbuf,
                         ubuf,
@@ -515,7 +739,8 @@ where
                     if item.span.csize == item.span.usize_ {
                         if done_tx
                             .send(Ok(DoneItem {
-                                idx: item.idx,
+                                order_pos: item.order_pos,
+                                chunk_idx: item.chunk_idx,
                                 ubuf: item.ubuf,
                                 decoded: false,
                                 uncompressed: true,
@@ -539,7 +764,8 @@ where
                             Ok(()) => {
                                 if done_tx
                                     .send(Ok(DoneItem {
-                                        idx: item.idx,
+                                        order_pos: item.order_pos,
+                                        chunk_idx: item.chunk_idx,
                                         ubuf: item.ubuf,
                                         decoded: true,
                                         uncompressed: false,
@@ -565,15 +791,15 @@ where
 
         let mut metrics = ResourceReadMetrics::default();
         let mut pending: BTreeMap<usize, DoneItem> = BTreeMap::new();
-        let mut next_idx = 0usize;
-        let mut next_uoff = 0u64;
+        let mut next_order = 0usize;
+        let total_needed = needed_indices.len();
         let mut consumer_err: Option<WimError> = None;
 
-        'consume: while next_idx < num_chunks_usize {
+        'consume: while next_order < total_needed {
             match done_rx.recv() {
                 Ok(Ok(done)) => {
-                    pending.insert(done.idx, done);
-                    while let Some(ready) = pending.remove(&next_idx) {
+                    pending.insert(done.order_pos, done);
+                    while let Some(ready) = pending.remove(&next_order) {
                         if ready.decoded {
                             metrics.chunks_decoded += 1;
                         }
@@ -582,15 +808,15 @@ where
                         }
                         metrics.decompress_time += ready.decompress_time;
 
-                        let chunk_len = ready.ubuf.len() as u64;
-                        if let Err(e) = on_chunk(next_idx as u64, next_uoff, &ready.ubuf) {
+                        if let Err(e) =
+                            on_chunk(ready.chunk_idx as u64, chunk_uoffs[ready.chunk_idx], &ready.ubuf)
+                        {
                             abort.store(true, Ordering::Relaxed);
                             consumer_err = Some(e);
                             break 'consume;
                         }
                         let _ = free_buf_tx.send(ready.ubuf);
-                        next_idx += 1;
-                        next_uoff += chunk_len;
+                        next_order += 1;
                     }
                 }
                 Ok(Err(e)) => {

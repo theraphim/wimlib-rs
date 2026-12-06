@@ -20,11 +20,19 @@ pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, Soli
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};
 pub use error::{Result, WimError};
 pub use header::{ResourceHeader, WimHeader, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID};
-pub use metadata::{Dentry, ImageMetadata, Inode, StreamEntry, StreamType};
-pub use resource::{ResourceSpec, read_resource_to_vec};
+pub use metadata::{
+    Dentry, ImageMetadata, Inode, StreamEntry, StreamType, filetime_to_unix_timespec,
+    is_valid_dentry_component_unix, is_valid_dentry_component_windows,
+};
+pub use resource::{
+    ResourceSpec, read_resource_to_vec, stream_non_solid_resource_with, stream_solid_resource,
+    stream_solid_resource_filtered,
+};
 pub use security::SecurityTable;
 pub use source::{FileSource, ReadAt};
-pub use tagged_items::{ObjectId, TaggedItem, UnixData, XattrEntry};
+pub use tagged_items::{
+    ObjectId, TaggedItem, UnixData, XattrEntry, is_linux_security_xattr, parse_old_linux_xattrs,
+};
 pub use verify::{VerifyStats, verify_archive};
 pub use xml::{ImageXmlInfo, WimXml, WindowsArch, WindowsVersion, WindowsXmlInfo};
 

@@ -94,6 +94,64 @@ pub fn parse_xattrs(mut data: &[u8]) -> Result<Vec<XattrEntry>> {
     Ok(out)
 }
 
+/// Parses packed `wimlib_xattr_entry_old` records from a `TAG_WIMLIB_LINUX_XATTRS` item payload.
+pub fn parse_old_linux_xattrs(mut data: &[u8]) -> Result<Vec<XattrEntry>> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        if data.len() < 8 {
+            return Err(WimError::InvalidMetadata(
+                "truncated TAG_WIMLIB_LINUX_XATTRS entry header",
+            ));
+        }
+        let name_len = u16::from_le_bytes(data[0..2].try_into().unwrap()) as usize;
+        let reserved = u16::from_le_bytes(data[2..4].try_into().unwrap());
+        let value_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        if reserved != 0 {
+            return Err(WimError::InvalidMetadata(
+                "non-zero reserved field in TAG_WIMLIB_LINUX_XATTRS entry",
+            ));
+        }
+        if name_len == 0 || name_len > 255 {
+            return Err(WimError::InvalidMetadata(
+                "invalid name length in TAG_WIMLIB_LINUX_XATTRS entry",
+            ));
+        }
+        if value_len > 65535 {
+            return Err(WimError::InvalidMetadata(
+                "invalid value length in TAG_WIMLIB_LINUX_XATTRS entry",
+            ));
+        }
+        let raw_len = 8 + name_len + value_len;
+        let padded_len = (raw_len + 3) & !3;
+        if data.len() < padded_len {
+            return Err(WimError::InvalidMetadata(
+                "truncated TAG_WIMLIB_LINUX_XATTRS entry payload",
+            ));
+        }
+        let name = &data[8..8 + name_len];
+        if name.contains(&0) {
+            return Err(WimError::InvalidMetadata(
+                "invalid NUL in TAG_WIMLIB_LINUX_XATTRS name",
+            ));
+        }
+        let value = &data[8 + name_len..raw_len];
+        out.push(XattrEntry {
+            name: name.to_vec(),
+            value: value.to_vec(),
+            flags: 0,
+        });
+        data = &data[padded_len..];
+    }
+    Ok(out)
+}
+
+/// Returns `true` if `name` is a Linux security-sensitive extended attribute.
+pub fn is_linux_security_xattr(name: &[u8]) -> bool {
+    name.starts_with(b"security.")
+        || name == b"system.posix_acl_access"
+        || name == b"system.posix_acl_default"
+}
+
 /// Parses `TAG_OBJECT_ID` payload into `ObjectId` if valid and non-null.
 pub fn parse_object_id(data: &[u8]) -> Option<ObjectId> {
     if data.len() < 16 {

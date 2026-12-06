@@ -48,6 +48,18 @@ pub enum WimError {
     #[error("decompression error: {0}")]
     Decompression(String),
 
+    #[error("referenced blob {hash} not found in archive ({context})", hash = HexDigest(*.hash))]
+    BlobNotFound { hash: [u8; 20], context: String },
+
+    #[error("invalid path in WIM metadata: {0}")]
+    InvalidPath(String),
+
+    #[error("unsupported extraction feature: {0}")]
+    UnsupportedFeature(String),
+
+    #[error("image extraction error: {0}")]
+    Apply(String),
+
     #[error("SHA-1 mismatch ({context}): expected {expected}, got {actual}", expected = HexDigest(*.expected), actual = HexDigest(*.actual))]
     HashMismatch {
         expected: [u8; 20],
