@@ -148,7 +148,10 @@ pub fn encode_link_reparse_data(tag: u32, target: &LinkReparseTarget) -> Result<
 
 /// Rewrites absolute Windows junction/symlink reparse targets to point under `target_nt_root`.
 ///
-/// Returns `Ok(None)` if `wim_blob` is not a valid link reparse payload or is already relative.
+/// Only rewrites paths whose NT top-level prefix (`\??\` or `\DosDevices\`) resolves to a drive
+/// letter (`X:` or `X:\...`), or bare drive-letter paths (`X:\...`). Returns `Ok(None)` if
+/// `wim_blob` is not a valid link reparse payload, is already relative, or targets another
+/// namespace such as `\??\Volume{...}`, `\??\UNC\...`, or `\Device\...`.
 pub fn fix_windows_link_reparse_data(
     tag: u32,
     wim_blob: &[u8],
@@ -161,7 +164,9 @@ pub fn fix_windows_link_reparse_data(
         return Ok(None);
     }
 
-    let mut relpath = strip_nt_device_prefix(&link.substitute_name);
+    let Some(mut relpath) = extract_drive_relative_path(&link.substitute_name) else {
+        return Ok(None);
+    };
     let mut nt_root = target_nt_root;
     if !relpath.is_empty() && nt_root.last() == Some(&(b'\\' as u16)) {
         nt_root = &nt_root[..nt_root.len() - 1];
@@ -172,7 +177,11 @@ pub fn fix_windows_link_reparse_data(
 
     let mut fixed_sub = Vec::with_capacity(nt_root.len() + 1 + relpath.len());
     fixed_sub.extend_from_slice(nt_root);
-    if !relpath.is_empty() && relpath[0] != b'\\' as u16 && !nt_root.is_empty() && nt_root.last() != Some(&(b'\\' as u16)) {
+    if !relpath.is_empty()
+        && relpath[0] != b'\\' as u16
+        && !nt_root.is_empty()
+        && nt_root.last() != Some(&(b'\\' as u16))
+    {
         fixed_sub.push(b'\\' as u16);
     }
     fixed_sub.extend_from_slice(relpath);
@@ -261,23 +270,47 @@ fn swap_path_separators(bytes: &mut [u8]) {
     }
 }
 
-fn skip_nt_toplevel_u16(mut path: &[u16]) -> &[u16] {
-    const PREFIXES: [&[u8]; 3] = [b"\\??\\", b"\\DosDevices\\", b"\\Device\\"];
-    for prefix in PREFIXES {
+fn strip_nt_prefix_ci<'a>(path: &'a [u16], prefixes: &[&[u8]]) -> Option<&'a [u16]> {
+    for &prefix in prefixes {
         if path.len() >= prefix.len()
             && path[..prefix.len()]
                 .iter()
                 .zip(prefix.iter())
-                .all(|(&a, &b)| (a as u8 as char).eq_ignore_ascii_case(&(b as char)) && a < 128)
+                .all(|(&a, &b)| u8::try_from(a).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
         {
-            path = &path[prefix.len()..];
-            while path.first() == Some(&(b'\\' as u16)) {
-                path = &path[1..];
+            let mut rest = &path[prefix.len()..];
+            while rest.first() == Some(&(b'\\' as u16)) {
+                rest = &rest[1..];
             }
-            return path;
+            return Some(rest);
         }
     }
-    path
+    None
+}
+
+fn is_ascii_drive_prefix(path: &[u16], allow_end: bool) -> bool {
+    let (Some(&drive), Some(&colon)) = (path.first(), path.get(1)) else {
+        return false;
+    };
+    let is_alpha = u8::try_from(drive).is_ok_and(|c| c.is_ascii_alphabetic());
+    if !is_alpha || colon != b':' as u16 {
+        return false;
+    }
+    match path.get(2) {
+        Some(&c) => c == b'\\' as u16,
+        None => allow_end,
+    }
+}
+
+fn extract_drive_relative_path(path: &[u16]) -> Option<&[u16]> {
+    if let Some(after_nt) = strip_nt_prefix_ci(path, &[b"\\??\\", b"\\DosDevices\\"]) {
+        return is_ascii_drive_prefix(after_nt, true).then_some(&after_nt[2..]);
+    }
+    is_ascii_drive_prefix(path, false).then_some(&path[2..])
+}
+
+fn skip_nt_toplevel_u16(path: &[u16]) -> &[u16] {
+    strip_nt_prefix_ci(path, &[b"\\??\\", b"\\DosDevices\\", b"\\Device\\"]).unwrap_or(path)
 }
 
 fn strip_nt_device_prefix(orig: &[u16]) -> &[u16] {
@@ -297,4 +330,160 @@ fn bytes_to_u16_le(bytes: &[u8]) -> Vec<u16> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u16s(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn encode_target(tag: u32, sub: &str, prt: &str, is_relative: bool) -> Vec<u8> {
+        encode_link_reparse_data(
+            tag,
+            &LinkReparseTarget {
+                substitute_name: u16s(sub),
+                print_name: u16s(prt),
+                is_relative,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fix_windows_link_rewrites_drive_letter_targets() {
+        let nt_root = u16s("\\??\\W:\\");
+
+        let blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "\\??\\C:\\Windows\\foo",
+            "C:\\Windows\\foo",
+            false,
+        );
+        let fixed = fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &blob, &nt_root)
+            .unwrap()
+            .expect("expected drive-letter symlink to be rewritten");
+        let parsed = parse_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &fixed).unwrap();
+        assert_eq!(parsed.substitute_name, u16s("\\??\\W:\\Windows\\foo"));
+        assert_eq!(parsed.print_name, u16s("W:\\Windows\\foo"));
+        assert!(!parsed.is_relative);
+
+        // Case-insensitive \DosDevices\ prefix and lowercase drive letter.
+        let dos_blob = encode_target(
+            IO_REPARSE_TAG_MOUNT_POINT,
+            "\\dosdevices\\c:\\Program Files\\App",
+            "c:\\Program Files\\App",
+            false,
+        );
+        let dos_fixed =
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &dos_blob, &nt_root)
+                .unwrap()
+                .expect("expected \\DosDevices\\ drive-letter mount point to be rewritten");
+        let dos_parsed = parse_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &dos_fixed).unwrap();
+        assert_eq!(
+            dos_parsed.substitute_name,
+            u16s("\\??\\W:\\Program Files\\App")
+        );
+        assert_eq!(dos_parsed.print_name, u16s("W:\\Program Files\\App"));
+
+        // Bare drive-letter path (X:\...).
+        let bare_blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "D:\\Users\\Public",
+            "D:\\Users\\Public",
+            false,
+        );
+        let bare_fixed =
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &bare_blob, &nt_root)
+                .unwrap()
+                .expect("expected bare drive-letter symlink to be rewritten");
+        let bare_parsed = parse_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &bare_fixed).unwrap();
+        assert_eq!(bare_parsed.substitute_name, u16s("\\??\\W:\\Users\\Public"));
+        assert_eq!(bare_parsed.print_name, u16s("W:\\Users\\Public"));
+
+        // Drive root without trailing backslash under \??\ (end-of-slice after ':').
+        let root_blob = encode_target(IO_REPARSE_TAG_MOUNT_POINT, "\\??\\C:", "C:", false);
+        let root_fixed =
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &root_blob, &nt_root)
+                .unwrap()
+                .expect("expected \\??\\C: target to be rewritten");
+        let root_parsed = parse_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &root_fixed).unwrap();
+        assert_eq!(root_parsed.substitute_name, u16s("\\??\\W:\\"));
+        assert_eq!(root_parsed.print_name, u16s("W:\\"));
+    }
+
+    #[test]
+    fn fix_windows_link_preserves_volume_guid_and_unc_and_device_targets() {
+        let nt_root = u16s("\\??\\W:\\");
+
+        let vol_blob = encode_target(
+            IO_REPARSE_TAG_MOUNT_POINT,
+            "\\??\\Volume{12345678-1234-1234-1234-1234567890ab}\\foo",
+            "\\??\\Volume{12345678-1234-1234-1234-1234567890ab}\\foo",
+            false,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &vol_blob, &nt_root).unwrap(),
+            None
+        );
+
+        let unc_blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "\\??\\UNC\\server\\share\\foo",
+            "\\\\server\\share\\foo",
+            false,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &unc_blob, &nt_root).unwrap(),
+            None
+        );
+
+        let bare_unc_blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "\\\\server\\share\\foo",
+            "\\\\server\\share\\foo",
+            false,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &bare_unc_blob, &nt_root)
+                .unwrap(),
+            None
+        );
+
+        let dev_blob = encode_target(
+            IO_REPARSE_TAG_MOUNT_POINT,
+            "\\Device\\HarddiskVolume1\\Windows\\foo",
+            "",
+            false,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_MOUNT_POINT, &dev_blob, &nt_root).unwrap(),
+            None
+        );
+
+        let drive_rel_blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "C:Windows\\foo",
+            "C:Windows\\foo",
+            false,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &drive_rel_blob, &nt_root)
+                .unwrap(),
+            None
+        );
+
+        let rel_blob = encode_target(
+            IO_REPARSE_TAG_SYMLINK,
+            "..\\WinSxS\\amd64",
+            "..\\WinSxS\\amd64",
+            true,
+        );
+        assert_eq!(
+            fix_windows_link_reparse_data(IO_REPARSE_TAG_SYMLINK, &rel_blob, &nt_root).unwrap(),
+            None
+        );
+    }
 }

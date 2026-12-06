@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
     GetLastError, HANDLE, LUID, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_ACCESS_DENIED,
     STATUS_CANNOT_DELETE, STATUS_DUPLICATE_NAME, STATUS_EAS_NOT_SUPPORTED,
-    STATUS_END_OF_FILE, STATUS_INVALID_EA_NAME, STATUS_INVALID_PARAMETER,
+    STATUS_END_OF_FILE, STATUS_INVALID_EA_NAME, STATUS_INVALID_OWNER, STATUS_INVALID_PARAMETER,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PENDING,
     STATUS_PRIVILEGE_NOT_HELD, STATUS_SHORT_NAMES_NOT_ENABLED_ON_VOLUME, SetLastError,
     UNICODE_STRING,
@@ -36,17 +36,21 @@ use windows_sys::Win32::Security::{
     GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     SACL_SECURITY_INFORMATION, SE_BACKUP_NAME, SE_CREATE_SYMBOLIC_LINK_NAME,
-    SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED,
-    SE_RESTORE_NAME, SE_SACL_AUTO_INHERITED, SE_SACL_AUTO_INHERIT_REQ, SE_SECURITY_NAME,
-    SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PRESENT, SE_MANAGE_VOLUME_NAME,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SACL_AUTO_INHERITED, SE_SACL_AUTO_INHERIT_REQ,
+    SE_SECURITY_NAME, SE_SELF_RELATIVE, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CloseEncryptedFileRaw, DELETE,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-    FILE_ATTRIBUTE_SYSTEM, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    GetFullPathNameW, GetVolumeInformationByHandleW, GetVolumeInformationW, OpenEncryptedFileRawW,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER, WriteEncryptedFileRaw,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_INTEGRITY_STREAM, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_TEMPORARY, FILE_ATTRIBUTE_UNPINNED, FILE_ATTRIBUTE_VIRTUAL,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFullPathNameW,
+    GetVolumeInformationByHandleW, GetVolumeInformationW, OpenEncryptedFileRawW, SYNCHRONIZE,
+    WRITE_DAC, WRITE_OWNER, WriteEncryptedFileRaw,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Ioctl::{
@@ -91,7 +95,14 @@ const SPECIAL_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_DIRECTORY
     | FILE_ATTRIBUTE_ENCRYPTED
     | FILE_ATTRIBUTE_SPARSE_FILE
-    | FILE_ATTRIBUTE_COMPRESSED;
+    | FILE_ATTRIBUTE_COMPRESSED
+    | FILE_ATTRIBUTE_DEVICE
+    | FILE_ATTRIBUTE_INTEGRITY_STREAM
+    | FILE_ATTRIBUTE_VIRTUAL
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_PINNED
+    | FILE_ATTRIBUTE_UNPINNED
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const LINK_RETRIES: usize = 32;
 
 /// Owned NT kernel handle closed deterministically on drop.
@@ -275,7 +286,7 @@ fn resolve_target_paths(target_dir: &Path) -> Result<(Vec<u16>, Vec<u16>, Option
         (nt, w32)
     };
 
-    let drive_slice = if full.starts_with(&ext_prefix) {
+    let drive_slice = if full.starts_with(&ext_prefix) || full.starts_with(&dev_prefix) {
         &full[4..]
     } else {
         full.as_slice()
@@ -298,8 +309,9 @@ struct TargetRoot {
     target_win32_prefix: Vec<u16>,
     drive_letter: Option<u16>,
     dir_handle: RwLock<Option<OwnedHandle>>,
-    tried_enable_short_names: AtomicBool,
+    enable_short_names_result: OnceLock<bool>,
     xattrs_supported: AtomicBool,
+    case_sensitive: AtomicBool,
 }
 
 impl TargetRoot {
@@ -312,8 +324,9 @@ impl TargetRoot {
             target_win32_prefix,
             drive_letter,
             dir_handle: RwLock::new(Some(handle)),
-            tried_enable_short_names: AtomicBool::new(false),
+            enable_short_names_result: OnceLock::new(),
             xattrs_supported: AtomicBool::new(true),
+            case_sensitive: AtomicBool::new(false),
         })
     }
 
@@ -434,12 +447,17 @@ impl TargetRoot {
                 Err(status)
             }
         } else {
+            let child_attrs = if self.case_sensitive.load(Ordering::Relaxed) {
+                0
+            } else {
+                OBJ_CASE_INSENSITIVE
+            };
             let res = self.with_dir_handle(|root_h| {
                 let oa = OBJECT_ATTRIBUTES {
                     Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
                     RootDirectory: root_h,
                     ObjectName: &obj_name,
-                    Attributes: OBJ_CASE_INSENSITIVE,
+                    Attributes: child_attrs,
                     SecurityDescriptor: core::ptr::null(),
                     SecurityQualityOfService: core::ptr::null(),
                 };
@@ -757,6 +775,8 @@ pub(crate) fn apply_windows(
     let features = probe_supported_features(&root);
     root.xattrs_supported
         .store(features.windows_xattrs, Ordering::Relaxed);
+    root.case_sensitive
+        .store(features.case_sensitive_filenames, Ordering::Relaxed);
 
     let t_plan = Instant::now();
     let plan = ApplyPlan::build(archive, metadata, features, options)?;
@@ -1189,69 +1209,68 @@ fn set_sparse_flag(h: HANDLE, rel_utf16: &[u16]) -> Result<()> {
 }
 
 fn try_enable_short_names_on_volume(root: &TargetRoot) -> bool {
-    if root.tried_enable_short_names.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    let Some(ch) = root.drive_letter else {
-        return false;
-    };
-    let vol_nt: [u16; 6] = [
-        b'\\' as u16,
-        b'?' as u16,
-        b'?' as u16,
-        b'\\' as u16,
-        ch,
-        b':' as u16,
-    ];
-    let Ok(name) = make_unicode_string(&vol_nt) else {
-        return false;
-    };
-    let oa = OBJECT_ATTRIBUTES {
-        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: core::ptr::null(),
-        SecurityQualityOfService: core::ptr::null(),
-    };
-    let mut h: HANDLE = core::ptr::null_mut();
-    let mut iosb = IO_STATUS_BLOCK::default();
-    let st = unsafe {
-        NtCreateFile(
-            &mut h,
-            GENERIC_WRITE | SYNCHRONIZE,
-            &oa,
-            &mut iosb,
-            core::ptr::null(),
-            0,
-            FILE_SHARE_VALID_FLAGS,
-            FILE_OPEN,
-            FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
-            core::ptr::null(),
-            0,
-        )
-    };
-    if !nt_success(st) {
-        return false;
-    }
-    let _guard = OwnedHandle(h);
-    let info = FILE_FS_PERSISTENT_VOLUME_INFORMATION {
-        VolumeFlags: 0,
-        FlagMask: PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED,
-        Version: 1,
-        Reserved: 0,
-    };
-    let info_bytes = unsafe {
-        core::slice::from_raw_parts(
-            (&raw const info).cast::<u8>(),
-            core::mem::size_of::<FILE_FS_PERSISTENT_VOLUME_INFORMATION>(),
-        )
-    };
-    nt_success(nt_fsctl(
-        _guard.as_raw(),
-        FSCTL_SET_PERSISTENT_VOLUME_STATE,
-        Some(info_bytes),
-    ))
+    *root.enable_short_names_result.get_or_init(|| {
+        let Some(ch) = root.drive_letter else {
+            return false;
+        };
+        let vol_nt: [u16; 6] = [
+            b'\\' as u16,
+            b'?' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            ch,
+            b':' as u16,
+        ];
+        let Ok(name) = make_unicode_string(&vol_nt) else {
+            return false;
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: core::ptr::null(),
+            SecurityQualityOfService: core::ptr::null(),
+        };
+        let mut h: HANDLE = core::ptr::null_mut();
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let st = unsafe {
+            NtCreateFile(
+                &mut h,
+                GENERIC_WRITE | SYNCHRONIZE,
+                &oa,
+                &mut iosb,
+                core::ptr::null(),
+                0,
+                FILE_SHARE_VALID_FLAGS,
+                FILE_OPEN,
+                FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if !nt_success(st) {
+            return false;
+        }
+        let _guard = OwnedHandle(h);
+        let info = FILE_FS_PERSISTENT_VOLUME_INFORMATION {
+            VolumeFlags: 0,
+            FlagMask: PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED,
+            Version: 1,
+            Reserved: 0,
+        };
+        let info_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&raw const info).cast::<u8>(),
+                core::mem::size_of::<FILE_FS_PERSISTENT_VOLUME_INFORMATION>(),
+            )
+        };
+        nt_success(nt_fsctl(
+            _guard.as_raw(),
+            FSCTL_SET_PERSISTENT_VOLUME_STATE,
+            Some(info_bytes),
+        ))
+    })
 }
 
 fn remove_conflicting_short_name(root: &TargetRoot, rel_utf16: &[u16], short_name: &[u16]) -> NTSTATUS {
@@ -1345,54 +1364,54 @@ fn set_short_name(
         }
     }
 
-    let mut iosb = IO_STATUS_BLOCK::default();
-    let mut status = unsafe {
-        NtSetInformationFile(
-            h,
-            &mut iosb,
-            storage.as_mut_ptr().cast(),
-            buf_bytes as u32,
-            FileShortNameInformation,
-        )
+    let mut call_set_short_name = || -> NTSTATUS {
+        let mut iosb = IO_STATUS_BLOCK::default();
+        unsafe {
+            NtSetInformationFile(
+                h,
+                &mut iosb,
+                storage.as_mut_ptr().cast(),
+                buf_bytes as u32,
+                FileShortNameInformation,
+            )
+        }
     };
+
+    let mut status = call_set_short_name();
     if nt_success(status) {
         return Ok(());
     }
 
-    if status == STATUS_SHORT_NAMES_NOT_ENABLED_ON_VOLUME {
-        if short_name.is_empty() {
+    if short_name.is_empty()
+        && matches!(
+            status,
+            STATUS_INVALID_PARAMETER | STATUS_SHORT_NAMES_NOT_ENABLED_ON_VOLUME
+        )
+    {
+        return Ok(());
+    }
+
+    if status == STATUS_SHORT_NAMES_NOT_ENABLED_ON_VOLUME
+        && try_enable_short_names_on_volume(root)
+    {
+        status = call_set_short_name();
+        if nt_success(status) {
             return Ok(());
-        }
-        if try_enable_short_names_on_volume(root) {
-            status = unsafe {
-                NtSetInformationFile(
-                    h,
-                    &mut iosb,
-                    storage.as_mut_ptr().cast(),
-                    buf_bytes as u32,
-                    FileShortNameInformation,
-                )
-            };
-            if nt_success(status) {
-                return Ok(());
-            }
         }
     }
 
     if status == STATUS_OBJECT_NAME_COLLISION && !short_name.is_empty() {
-        let rm_status = remove_conflicting_short_name(root, rel_utf16, short_name);
-        if nt_success(rm_status) {
-            status = unsafe {
-                NtSetInformationFile(
-                    h,
-                    &mut iosb,
-                    storage.as_mut_ptr().cast(),
-                    buf_bytes as u32,
-                    FileShortNameInformation,
-                )
-            };
+        for _ in 0..8 {
+            let rm_status = remove_conflicting_short_name(root, rel_utf16, short_name);
+            if !(nt_success(rm_status) || rm_status == STATUS_OBJECT_NAME_NOT_FOUND) {
+                break;
+            }
+            status = call_set_short_name();
             if nt_success(status) {
                 return Ok(());
+            }
+            if status != STATUS_OBJECT_NAME_COLLISION {
+                break;
             }
         }
     }
@@ -2649,7 +2668,9 @@ fn set_windows_xattrs(
         return Ok(());
     }
     if status == STATUS_EAS_NOT_SUPPORTED {
-        root.xattrs_supported.store(false, Ordering::Relaxed);
+        if !inode.is_reparse_point() {
+            root.xattrs_supported.store(false, Ordering::Relaxed);
+        }
         return Ok(());
     }
     if status == STATUS_INVALID_EA_NAME {
@@ -2663,6 +2684,7 @@ fn set_security_descriptor(
     h: HANDLE,
     rel_utf16: &[u16],
     raw_sd: &[u8],
+    has_system_security: bool,
     options: &ApplyOptions,
     sd_degraded: &AtomicU64,
     sd_ignored: &AtomicU64,
@@ -2671,6 +2693,22 @@ fn set_security_descriptor(
     unsafe {
         core::ptr::copy_nonoverlapping(raw_sd.as_ptr(), aligned.as_mut_ptr().cast::<u8>(), raw_sd.len());
     }
+
+    let (self_relative, orig_control, owner_off, group_off, sacl_off, dacl_off) =
+        if raw_sd.len() >= 20 {
+            let ctrl = u16::from_le_bytes([raw_sd[2], raw_sd[3]]);
+            (
+                (ctrl & SE_SELF_RELATIVE) != 0,
+                ctrl,
+                u32::from_le_bytes([raw_sd[4], raw_sd[5], raw_sd[6], raw_sd[7]]),
+                u32::from_le_bytes([raw_sd[8], raw_sd[9], raw_sd[10], raw_sd[11]]),
+                u32::from_le_bytes([raw_sd[12], raw_sd[13], raw_sd[14], raw_sd[15]]),
+                u32::from_le_bytes([raw_sd[16], raw_sd[17], raw_sd[18], raw_sd[19]]),
+            )
+        } else {
+            (false, 0, 0, 0, 0, 0)
+        };
+
     if raw_sd.len() >= 4 {
         let mut control = u16::from_le_bytes([raw_sd[2], raw_sd[3]]);
         if (control & SE_DACL_AUTO_INHERITED) != 0 {
@@ -2687,14 +2725,41 @@ fn set_security_descriptor(
         bytes[3] = ctrl_bytes[1];
     }
 
-    let mut info = OWNER_SECURITY_INFORMATION
-        | GROUP_SECURITY_INFORMATION
-        | DACL_SECURITY_INFORMATION
-        | SACL_SECURITY_INFORMATION
-        | LABEL_SECURITY_INFORMATION
-        | BACKUP_SECURITY_INFORMATION;
-    let sd_ptr: PSECURITY_DESCRIPTOR = aligned.as_mut_ptr().cast();
+    let mut info = 0u32;
+    if !self_relative || owner_off != 0 {
+        info |= OWNER_SECURITY_INFORMATION;
+    }
+    if !self_relative || group_off != 0 {
+        info |= GROUP_SECURITY_INFORMATION;
+    }
+    if !self_relative || dacl_off != 0 || (orig_control & SE_DACL_PRESENT) != 0 {
+        info |= DACL_SECURITY_INFORMATION;
+    }
+
     let mut downgraded = false;
+    if has_system_security {
+        info |= SACL_SECURITY_INFORMATION
+            | LABEL_SECURITY_INFORMATION
+            | BACKUP_SECURITY_INFORMATION;
+    } else if !self_relative || sacl_off != 0 {
+        if options.strict_acls {
+            return Err(nt_err(
+                "set security descriptor",
+                &utf16_to_display(rel_utf16),
+                STATUS_PRIVILEGE_NOT_HELD,
+            ));
+        }
+        downgraded = true;
+    }
+
+    if info == 0 {
+        if downgraded {
+            sd_ignored.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
+    let sd_ptr: PSECURITY_DESCRIPTOR = aligned.as_mut_ptr().cast();
 
     loop {
         let status = unsafe { NtSetSecurityObject(h, info, sd_ptr) };
@@ -2706,25 +2771,32 @@ fn set_security_descriptor(
         }
 
         if !options.strict_acls
-            && matches!(status, STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED)
+            && matches!(
+                status,
+                STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED | STATUS_INVALID_OWNER
+            )
         {
-            if (info & SACL_SECURITY_INFORMATION) != 0 {
-                info &= !(SACL_SECURITY_INFORMATION
-                    | LABEL_SECURITY_INFORMATION
-                    | BACKUP_SECURITY_INFORMATION);
-                downgraded = true;
-                continue;
-            }
-            if (info & DACL_SECURITY_INFORMATION) != 0 {
-                info &= !DACL_SECURITY_INFORMATION;
-                downgraded = true;
-                continue;
-            }
-            if (info & OWNER_SECURITY_INFORMATION) != 0 {
+            const SYSTEM_INFO_MASK: u32 = SACL_SECURITY_INFORMATION
+                | LABEL_SECURITY_INFORMATION
+                | BACKUP_SECURITY_INFORMATION;
+            if status != STATUS_INVALID_OWNER && (info & SYSTEM_INFO_MASK) != 0 {
+                info &= !SYSTEM_INFO_MASK;
+            } else if (info & OWNER_SECURITY_INFORMATION) != 0 {
                 info &= !OWNER_SECURITY_INFORMATION;
-                downgraded = true;
-                continue;
+            } else if (info & GROUP_SECURITY_INFORMATION) != 0 {
+                info &= !GROUP_SECURITY_INFORMATION;
+            } else if (info & DACL_SECURITY_INFORMATION) != 0 {
+                info &= !DACL_SECURITY_INFORMATION;
+            } else {
+                sd_ignored.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
+            if info == 0 {
+                sd_ignored.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            downgraded = true;
+            continue;
         }
 
         if options.strict_acls {
@@ -2759,12 +2831,12 @@ fn apply_metadata_at(
                     perms &= !ACCESS_SYSTEM_SECURITY;
                     continue;
                 }
-                if (perms & WRITE_DAC) != 0 {
-                    perms &= !WRITE_DAC;
-                    continue;
-                }
                 if (perms & WRITE_OWNER) != 0 {
                     perms &= !WRITE_OWNER;
+                    continue;
+                }
+                if (perms & WRITE_DAC) != 0 {
+                    perms &= !WRITE_DAC;
                     continue;
                 }
                 return Err(nt_err("open for metadata", &utf16_to_display(rel_utf16), status));
@@ -2791,6 +2863,7 @@ fn apply_metadata_at(
                 handle.as_raw(),
                 rel_utf16,
                 raw_sd,
+                (perms & ACCESS_SYSTEM_SECURITY) != 0,
                 options,
                 &counters.sd_degraded,
                 &counters.sd_ignored,
@@ -2799,7 +2872,11 @@ fn apply_metadata_at(
     }
 
     let attrs = {
-        let filtered = inode.attributes & !SPECIAL_ATTRIBUTES;
+        let mut mask = SPECIAL_ATTRIBUTES;
+        if inode.is_directory() {
+            mask |= FILE_ATTRIBUTE_TEMPORARY;
+        }
+        let filtered = inode.attributes & !mask;
         if filtered == 0 {
             FILE_ATTRIBUTE_NORMAL
         } else {

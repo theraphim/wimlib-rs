@@ -253,6 +253,20 @@ enum RangeOutcome {
     Fatal(WimError),
 }
 
+enum ProbeOutcome {
+    Response {
+        status: StatusCode,
+        headers: ResponseHeaders,
+        bytes_read: usize,
+    },
+    Redirect(String),
+    Retryable {
+        err: Option<WimError>,
+        status: Option<u16>,
+    },
+    Fatal(WimError),
+}
+
 fn is_redirect_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
@@ -570,87 +584,176 @@ impl AsyncHttpRangeSource {
         )))
     }
 
+    async fn wait_for_retry(&self, attempt: &mut usize) -> bool {
+        if *attempt < self.options.max_retries {
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100u64 << (*attempt).min(5))).await;
+            *attempt += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     async fn probe_request_with_redirects(
         &self,
         method: Method,
         cur: &mut ParsedUrl,
         range: Option<(u64, u64)>,
     ) -> Result<(StatusCode, ResponseHeaders)> {
+        let read_probe_body = method == Method::GET && range == Some((0, 0));
         for _hop in 0..=MAX_REDIRECTS {
-            let req = self.build_request(method.clone(), cur, range)?;
-            let permit = self.acquire_permit().await?;
-            let res = tokio::time::timeout(self.options.request_timeout, async {
-                let resp = self
-                    .client
-                    .request(req)
-                    .await
-                    .map_err(|e| WimError::Io(io::Error::other(format!("HTTP probe failed: {e}"))))?;
-                self.record_response_metrics(resp.version());
-                let status = resp.status();
-                let hdrs = extract_headers(resp.headers());
+            let mut attempt = 0usize;
+            loop {
+                let req = self.build_request(method.clone(), cur, range)?;
+                let permit = self.acquire_permit().await?;
+                let attempt_res = tokio::time::timeout(
+                    self.options.request_timeout,
+                    self.send_and_collect_probe(req, read_probe_body),
+                )
+                .await;
+                drop(permit);
 
-                if !is_redirect_status(status)
-                    && method == Method::GET
-                    && range == Some((0, 0))
-                    && status == StatusCode::PARTIAL_CONTENT
-                {
-                    let mut body = resp.into_body();
-                    let mut read_len = 0usize;
-                    while let Some(frame_res) = body.frame().await {
-                        let frame = frame_res.map_err(|e| {
-                            WimError::Io(io::Error::other(format!("HTTP probe body error: {e}")))
-                        })?;
-                        if let Some(data) = frame.data_ref() {
-                            read_len = read_len
-                                .checked_add(data.len())
-                                .ok_or(WimError::UnexpectedEof)?;
-                            if read_len > MAX_PROBE_BODY_BYTES {
-                                return Err(WimError::Apply(
-                                    "HTTP 206 probe body exceeded maximum size".into(),
-                                ));
-                            }
+                match attempt_res {
+                    Ok(ProbeOutcome::Response {
+                        status,
+                        headers,
+                        bytes_read,
+                    }) => {
+                        if bytes_read > 0 {
+                            self.http_bytes_fetched
+                                .fetch_add(bytes_read as u64, Ordering::Relaxed);
                         }
+                        return Ok((status, headers));
                     }
-                    return Ok::<_, WimError>((status, hdrs, read_len));
+                    Ok(ProbeOutcome::Redirect(loc)) => {
+                        *cur = cur.resolve_location(&loc)?;
+                        break;
+                    }
+                    Ok(ProbeOutcome::Retryable { err, status }) => {
+                        if self.wait_for_retry(&mut attempt).await {
+                            continue;
+                        }
+                        return match status {
+                            Some(code) => Err(WimError::Apply(format!(
+                                "HTTP {} probe failed with status {code}",
+                                method.as_str()
+                            ))),
+                            None => Err(err.unwrap_or_else(|| {
+                                WimError::Io(io::Error::other("HTTP probe failed"))
+                            })),
+                        };
+                    }
+                    Ok(ProbeOutcome::Fatal(err)) => return Err(err),
+                    Err(_elapsed) => {
+                        if self.wait_for_retry(&mut attempt).await {
+                            continue;
+                        }
+                        return Err(WimError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "HTTP probe timed out after {:?}",
+                                self.options.request_timeout
+                            ),
+                        )));
+                    }
                 }
-
-                drain_body(resp.into_body(), MAX_DRAIN_BYTES).await;
-                Ok((status, hdrs, 0))
-            })
-            .await;
-            drop(permit);
-
-            let (status, hdrs, read_len) = res.map_err(|_| {
-                WimError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "HTTP probe timed out after {:?}",
-                        self.options.request_timeout
-                    ),
-                ))
-            })??;
-
-            if is_redirect_status(status) {
-                let Some(loc) = hdrs.location.as_deref() else {
-                    return Err(WimError::Apply(format!(
-                        "HTTP {} redirect missing Location header",
-                        status.as_u16()
-                    )));
-                };
-                *cur = cur.resolve_location(loc)?;
-                continue;
             }
-
-            if read_len > 0 {
-                self.http_bytes_fetched
-                    .fetch_add(read_len as u64, Ordering::Relaxed);
-            }
-            return Ok((status, hdrs));
         }
 
         Err(WimError::Apply(
             "exceeded maximum HTTP redirects (10)".into(),
         ))
+    }
+
+    async fn send_and_collect_probe(
+        &self,
+        req: Request<Empty<Bytes>>,
+        read_probe_body: bool,
+    ) -> ProbeOutcome {
+        let resp = match self.client.request(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return ProbeOutcome::Retryable {
+                    err: Some(WimError::Io(io::Error::other(format!(
+                        "HTTP probe failed: {e}"
+                    )))),
+                    status: None,
+                };
+            }
+        };
+
+        self.record_response_metrics(resp.version());
+        let status = resp.status();
+        let hdrs = extract_headers(resp.headers());
+
+        if is_redirect_status(status) {
+            drain_body(resp.into_body(), MAX_DRAIN_BYTES).await;
+            return match hdrs.location {
+                Some(loc) => ProbeOutcome::Redirect(loc),
+                None => ProbeOutcome::Fatal(WimError::Apply(format!(
+                    "HTTP {} redirect missing Location header",
+                    status.as_u16()
+                ))),
+            };
+        }
+
+        if is_retryable_status(status) {
+            drain_body(resp.into_body(), MAX_DRAIN_BYTES).await;
+            return ProbeOutcome::Retryable {
+                err: None,
+                status: Some(status.as_u16()),
+            };
+        }
+
+        if read_probe_body && status == StatusCode::PARTIAL_CONTENT {
+            let mut body = resp.into_body();
+            let mut read_len = 0usize;
+            while let Some(frame_res) = body.frame().await {
+                let frame = match frame_res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return ProbeOutcome::Retryable {
+                            err: Some(WimError::Io(io::Error::other(format!(
+                                "HTTP probe body error: {e}"
+                            )))),
+                            status: None,
+                        };
+                    }
+                };
+                if let Some(data) = frame.data_ref() {
+                    let Some(next_len) = read_len.checked_add(data.len()) else {
+                        return ProbeOutcome::Fatal(WimError::UnexpectedEof);
+                    };
+                    read_len = next_len;
+                    if read_len > MAX_PROBE_BODY_BYTES {
+                        return ProbeOutcome::Fatal(WimError::Apply(
+                            "HTTP 206 probe body exceeded maximum size".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(cl) = hdrs.content_length
+                && (read_len as u64) != cl
+            {
+                return ProbeOutcome::Retryable {
+                    err: Some(WimError::UnexpectedEof),
+                    status: None,
+                };
+            }
+            return ProbeOutcome::Response {
+                status,
+                headers: hdrs,
+                bytes_read: read_len,
+            };
+        }
+
+        drain_body(resp.into_body(), MAX_DRAIN_BYTES).await;
+        ProbeOutcome::Response {
+            status,
+            headers: hdrs,
+            bytes_read: 0,
+        }
     }
 
     async fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<Bytes> {
@@ -692,10 +795,7 @@ impl AsyncHttpRangeSource {
                     self.set_probed_state(cur_url.clone());
                 }
                 Ok(RangeOutcome::Retryable { err, status }) => {
-                    if attempt < self.options.max_retries {
-                        self.retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(100u64 << attempt.min(5))).await;
-                        attempt += 1;
+                    if self.wait_for_retry(&mut attempt).await {
                         continue;
                     }
                     return match status {
@@ -709,10 +809,7 @@ impl AsyncHttpRangeSource {
                 }
                 Ok(RangeOutcome::Fatal(err)) => return Err(err),
                 Err(_elapsed) => {
-                    if attempt < self.options.max_retries {
-                        self.retries.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(100u64 << attempt.min(5))).await;
-                        attempt += 1;
+                    if self.wait_for_retry(&mut attempt).await {
                         continue;
                     }
                     return Err(WimError::Io(io::Error::new(
@@ -929,5 +1026,216 @@ impl AsyncReadAt for AsyncHttpRangeSource {
 
     fn preferred_prefetch(&self) -> usize {
         self.options.prefetch_concurrency.max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_head(stream: &mut tokio::net::TcpStream) {
+        let mut buf = [0u8; 1024];
+        let mut total = Vec::new();
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total.extend_from_slice(&buf[..n]);
+                    if total.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn spawn_raw_sequence_server<F, Fut>(handler: F) -> (u16, Arc<AtomicUsize>)
+    where
+        F: Fn(usize, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_bg = Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let idx = count_bg.fetch_add(1, Ordering::SeqCst);
+                let fut = handler(idx, stream);
+                tokio::spawn(fut);
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn probe_retries_on_transport_reset() {
+        let (port, count) = spawn_raw_sequence_server(|idx, mut stream| async move {
+            if idx < 2 {
+                drop(stream);
+                return;
+            }
+            read_http_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        })
+        .await;
+
+        let opts = AsyncHttpRangeOptions {
+            max_retries: 3,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let src = AsyncHttpRangeSource::open_with(&format!("http://127.0.0.1:{port}/boot.wim"), opts)
+            .await
+            .unwrap();
+        assert_eq!(src.len(), 1024);
+        assert_eq!(src.stats().retries, 2);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn probe_retries_on_timeout() {
+        let (port, count) = spawn_raw_sequence_server(|idx, mut stream| async move {
+            read_http_head(&mut stream).await;
+            if idx == 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return;
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 512\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        })
+        .await;
+
+        let opts = AsyncHttpRangeOptions {
+            max_retries: 2,
+            request_timeout: Duration::from_millis(60),
+            ..Default::default()
+        };
+        let src = AsyncHttpRangeSource::open_with(&format!("http://127.0.0.1:{port}/boot.wim"), opts)
+            .await
+            .unwrap();
+        assert_eq!(src.len(), 512);
+        assert_eq!(src.stats().retries, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn probe_retries_503_and_get_body_error_but_not_404_or_501() {
+        // 503 twice -> 501 (immediate fallback, no retries) -> 206 truncated body -> 206 valid body.
+        let (port, count) = spawn_raw_sequence_server(|idx, mut stream| async move {
+            read_http_head(&mut stream).await;
+            let resp: &[u8] = match idx {
+                0 | 1 => b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                2 => b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                3 => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2048\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                _ => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2048\r\nContent-Length: 1\r\nConnection: close\r\n\r\nZ",
+            };
+            let _ = stream.write_all(resp).await;
+        })
+        .await;
+
+        let opts = AsyncHttpRangeOptions {
+            max_retries: 4,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let src = AsyncHttpRangeSource::open_with(&format!("http://127.0.0.1:{port}/boot.wim"), opts)
+            .await
+            .unwrap();
+        assert_eq!(src.len(), 2048);
+        assert_eq!(src.stats().retries, 3);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+
+        // 404 must fail immediately without retrying.
+        let (port_404, count_404) = spawn_raw_sequence_server(|_idx, mut stream| async move {
+            read_http_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        })
+        .await;
+        let opts_404 = AsyncHttpRangeOptions {
+            max_retries: 4,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let err = AsyncHttpRangeSource::open_with(
+            &format!("http://127.0.0.1:{port_404}/missing.wim"),
+            opts_404,
+        )
+        .await
+        .err()
+        .expect("404 should fail");
+        assert!(matches!(err, WimError::Apply(_)), "unexpected err: {err:?}");
+        assert_eq!(count_404.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_retries_per_hop_after_redirect_and_errors_when_exhausted() {
+        // Hop 0: reset once -> 302 redirect. Hop 1: reset twice -> 200 OK.
+        let (port, count) = spawn_raw_sequence_server(|idx, mut stream| async move {
+            match idx {
+                0 | 2 | 3 => drop(stream),
+                1 => {
+                    read_http_head(&mut stream).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /final.wim\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+                _ => {
+                    read_http_head(&mut stream).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        })
+        .await;
+
+        let opts = AsyncHttpRangeOptions {
+            max_retries: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let src = AsyncHttpRangeSource::open_with(&format!("http://127.0.0.1:{port}/boot.wim"), opts)
+            .await
+            .unwrap();
+        assert_eq!(src.len(), 4096);
+        assert_eq!(src.stats().retries, 3);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+
+        // Exhausting max_retries fails with Io error after max_retries + 1 attempts.
+        let (port_fail, count_fail) = spawn_raw_sequence_server(|_idx, stream| async move {
+            drop(stream);
+        })
+        .await;
+        let opts_fail = AsyncHttpRangeOptions {
+            max_retries: 2,
+            request_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let err = AsyncHttpRangeSource::open_with(
+            &format!("http://127.0.0.1:{port_fail}/dead.wim"),
+            opts_fail,
+        )
+        .await
+        .err()
+        .expect("exhausted retries should fail");
+        assert!(matches!(err, WimError::Io(_)), "unexpected err: {err:?}");
+        assert_eq!(count_fail.load(Ordering::SeqCst), 3);
     }
 }
