@@ -82,6 +82,7 @@ use crate::tagged_items::XattrEntry;
 use super::plan::{
     ApplyPlan, NonSolidJob, SolidBlobJob, StreamTarget, SupportedFeatures, TargetStreamKind,
 };
+use super::progress::{ApplyPhase, ProgressReporter};
 use super::sparse::write_sparse_chunks;
 use super::{ApplyOptions, ApplyStats};
 
@@ -652,6 +653,87 @@ impl Default for BlobCounters {
     }
 }
 
+fn windows_plan_totals(
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    features: SupportedFeatures,
+) -> (u64, u64, u64, u64) {
+    let dirs_total = plan.dir_plan_idxs.len() as u64;
+    let mut files_total = 0u64;
+    let mut bytes_total = 0u64;
+    let mut unique_bytes_total = 0u64;
+
+    for &inode_idx in &plan.empty_nondir_inodes {
+        if plan.inode_primary_alias[inode_idx].is_none() {
+            continue;
+        }
+        let inode = &metadata.inodes[inode_idx];
+        let count_as_empty = !(inode.is_reparse_point() && features.reparse_points)
+            && !(inode.is_encrypted() && features.efs);
+        if count_as_empty {
+            let copies = if features.hard_links {
+                1u64
+            } else {
+                plan.inode_aliases[inode_idx].len() as u64
+            };
+            files_total += copies;
+        }
+    }
+
+    for &primary_pi in &plan.empty_reparse_dentries {
+        let inode_idx = plan.planned_dentries[primary_pi].inode_idx;
+        let copies = if features.hard_links {
+            1u64
+        } else {
+            plan.inode_aliases[inode_idx].len() as u64
+        };
+        files_total += copies;
+    }
+
+    let mut accum = |size: u64, targets: &[StreamTarget]| {
+        if size == 0 {
+            return;
+        }
+        unique_bytes_total += size;
+        for t in targets {
+            let copies = if features.hard_links {
+                1u64
+            } else {
+                t.alias_plan_idxs.len() as u64
+            };
+            match &t.kind {
+                TargetStreamKind::UnnamedData => {
+                    files_total += copies;
+                    bytes_total += size * copies;
+                }
+                TargetStreamKind::NamedData(_) => {
+                    bytes_total += size * copies;
+                }
+                TargetStreamKind::ReparsePoint => {
+                    files_total += copies;
+                }
+                TargetStreamKind::EfsRawData => {
+                    bytes_total += size * copies;
+                    if !metadata.inodes[t.inode_idx].has_directory_attr() {
+                        files_total += copies;
+                    }
+                }
+            }
+        }
+    };
+
+    for job in &plan.non_solid_jobs {
+        accum(job.spec.uncompressed_size, &job.targets);
+    }
+    for splan in &plan.solid_resources {
+        for job in &splan.blobs {
+            accum(job.size, &job.targets);
+        }
+    }
+
+    (dirs_total, files_total, bytes_total, unique_bytes_total)
+}
+
 /// Queries target filesystem capabilities on Windows (`GetVolumeInformationByHandleW`).
 pub fn windows_supported_features(target_dir: &Path) -> Result<SupportedFeatures> {
     enable_apply_privileges();
@@ -660,14 +742,16 @@ pub fn windows_supported_features(target_dir: &Path) -> Result<SupportedFeatures
 }
 
 /// Extracts `image_index` into `target_dir` using native Windows NT APIs.
-pub fn apply_windows(
+pub(crate) fn apply_windows(
     archive: &WimArchive,
     image_index: u32,
     metadata: &ImageMetadata,
     metadata_time: std::time::Duration,
     target_dir: &Path,
     options: &ApplyOptions,
+    reporter: &mut ProgressReporter,
 ) -> Result<ApplyStats> {
+    reporter.emit_phase(ApplyPhase::Planning)?;
     enable_apply_privileges();
     let root = TargetRoot::open(target_dir)?;
     let features = probe_supported_features(&root);
@@ -677,6 +761,10 @@ pub fn apply_windows(
     let t_plan = Instant::now();
     let plan = ApplyPlan::build(archive, metadata, features, options)?;
     let plan_time = t_plan.elapsed();
+
+    let (dirs_total, files_total, bytes_total, unique_bytes_total) =
+        windows_plan_totals(&plan, metadata, features);
+    reporter.set_totals(dirs_total, files_total, bytes_total, unique_bytes_total);
 
     let eff_threads = if options.threads == 0 {
         std::thread::available_parallelism()
@@ -696,12 +784,16 @@ pub fn apply_windows(
     };
 
     // Phase 1a: Create directories top-down sequentially.
+    reporter.emit_phase(ApplyPhase::CreatingTree)?;
     let t_tree = Instant::now();
     for &plan_idx in &plan.dir_plan_idxs {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[plan_idx];
         let inode = &metadata.inodes[pd.inode_idx];
         create_directory_at(&root, pd.rel_path_utf16.as_slice(), &pd.short_name, inode, features, options, &counters)?;
         stats.dirs_created += 1;
+        reporter.add_dirs(1);
+        reporter.maybe_emit(ApplyPhase::CreatingTree)?;
     }
 
     // Phase 1b: Create all nondirectory files and hard links in parallel.
@@ -709,6 +801,7 @@ pub fn apply_windows(
     let nd_count = plan.nondir_inodes.len();
     if eff_threads <= 1 || nd_count < 64 {
         for &inode_idx in &plan.nondir_inodes {
+            reporter.check_cancelled()?;
             create_nondir_inode(
                 &root,
                 &plan,
@@ -718,7 +811,9 @@ pub fn apply_windows(
                 features,
                 options,
                 &counters,
+                reporter,
             )?;
+            reporter.maybe_emit(ApplyPhase::CreatingTree)?;
         }
     } else {
         let next_nd = AtomicUsize::new(0);
@@ -728,7 +823,7 @@ pub fn apply_windows(
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(s.spawn(|| -> Result<()> {
-                    while !abort.load(Ordering::Relaxed) {
+                    while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                         let idx = next_nd.fetch_add(1, Ordering::Relaxed);
                         if idx >= nd_count {
                             break;
@@ -743,11 +838,17 @@ pub fn apply_windows(
                             features,
                             options,
                             &counters,
+                            reporter,
                         ) {
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
                         }
+                        if let Err(e) = reporter.maybe_emit(ApplyPhase::CreatingTree) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
                     }
+                    reporter.check_cancelled()?;
                     Ok(())
                 }));
             }
@@ -762,6 +863,7 @@ pub fn apply_windows(
     // Create empty named data streams (DesiredAccess = 0 workaround for restrictive parent DACLs)
     // and zero-payload reparse points.
     for (primary_pi, stream_name) in &plan.empty_ads {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[*primary_pi];
         let aliases: &[usize] = if features.hard_links {
             core::slice::from_ref(primary_pi)
@@ -779,6 +881,7 @@ pub fn apply_windows(
     }
 
     for primary_pi in &plan.empty_reparse_dentries {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[*primary_pi];
         let inode = &metadata.inodes[pd.inode_idx];
         let aliases: &[usize] = if features.hard_links {
@@ -789,11 +892,13 @@ pub fn apply_windows(
         for &alias_pi in aliases {
             let apd = &plan.planned_dentries[alias_pi];
             apply_reparse_payload(&root, &apd.rel_path_utf16, inode, &[], &plan, options, &counters)?;
+            reporter.add_files(1);
         }
     }
     stats.create_tree_time = t_tree.elapsed();
 
     // Phase 2: Extract non-solid and solid blobs.
+    reporter.emit_phase(ApplyPhase::ExtractingData)?;
     let t_extract = Instant::now();
     extract_non_solid_phase(
         archive,
@@ -804,6 +909,7 @@ pub fn apply_windows(
         options,
         eff_threads,
         &counters,
+        reporter,
     )?;
     extract_solid_phase(
         archive,
@@ -814,16 +920,20 @@ pub fn apply_windows(
         options,
         eff_threads,
         &counters,
+        reporter,
     )?;
     stats.extract_time = t_extract.elapsed();
 
     // Phase 3: Apply metadata bottom-up.
     // Nondirectory files can safely run in parallel before directories get restrictive ACLs/READONLY.
+    reporter.emit_phase(ApplyPhase::ApplyingMetadata)?;
     let t_meta = Instant::now();
     let meta_workers = eff_threads.min(nd_count.max(1));
     if meta_workers <= 1 || nd_count < 64 {
         for &inode_idx in &plan.nondir_inodes {
+            reporter.check_cancelled()?;
             apply_nondir_metadata(&root, &plan, metadata, inode_idx, features, options, &counters)?;
+            reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
         }
     } else {
         let next_nd = AtomicUsize::new(0);
@@ -832,7 +942,7 @@ pub fn apply_windows(
             let mut handles = Vec::with_capacity(meta_workers);
             for _ in 0..meta_workers {
                 handles.push(s.spawn(|| -> Result<()> {
-                    while !abort.load(Ordering::Relaxed) {
+                    while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                         let idx = next_nd.fetch_add(1, Ordering::Relaxed);
                         if idx >= nd_count {
                             break;
@@ -849,7 +959,12 @@ pub fn apply_windows(
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
                         }
+                        if let Err(e) = reporter.maybe_emit(ApplyPhase::ApplyingMetadata) {
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
                     }
+                    reporter.check_cancelled()?;
                     Ok(())
                 }));
             }
@@ -862,6 +977,7 @@ pub fn apply_windows(
     }
 
     for &plan_idx in plan.dir_plan_idxs.iter().rev() {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[plan_idx];
         let inode = &metadata.inodes[pd.inode_idx];
         apply_metadata_at(
@@ -874,6 +990,7 @@ pub fn apply_windows(
             options,
             &counters,
         )?;
+        reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
     }
 
     if let Some(root_inode_idx) = plan.root_inode_idx {
@@ -904,6 +1021,7 @@ pub fn apply_windows(
     stats.warnings.security_descriptors_ignored += counters.sd_ignored.into_inner();
     stats.warnings.object_ids_ignored += counters.object_id_failures.into_inner();
     stats.warnings.xattrs_ignored += counters.xattr_failures.into_inner();
+    reporter.emit_phase(ApplyPhase::Done)?;
 
     Ok(stats)
 }
@@ -1400,6 +1518,7 @@ fn create_nondir_inode(
     features: SupportedFeatures,
     options: &ApplyOptions,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
     let Some(primary_pi) = plan.inode_primary_alias[inode_idx] else {
         return Ok(());
@@ -1436,6 +1555,7 @@ fn create_nondir_inode(
         }
         if count_as_empty {
             counters.empty_files_created.fetch_add(1, Ordering::Relaxed);
+            reporter.add_files(1);
         }
     } else {
         for &alias_pi in aliases {
@@ -1456,6 +1576,7 @@ fn create_nondir_inode(
             )?;
             if count_as_empty {
                 counters.empty_files_created.fetch_add(1, Ordering::Relaxed);
+                reporter.add_files(1);
             }
         }
     }
@@ -1833,6 +1954,8 @@ fn finalize_blob_outputs(
     features: SupportedFeatures,
     options: &ApplyOptions,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
+    bytes_already_reported: bool,
 ) -> Result<()> {
     let mut first_data_rel: Option<Vec<u16>> = None;
     for oh in &open_handles {
@@ -1867,17 +1990,26 @@ fn finalize_blob_outputs(
         match &target.kind {
             TargetStreamKind::UnnamedData => {
                 counters.files_extracted.fetch_add(copies, Ordering::Relaxed);
+                let written = blob_size * copies;
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(blob_size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                reporter.add_files(copies);
+                if !bytes_already_reported {
+                    reporter.add_bytes(written, 0);
+                }
             }
             TargetStreamKind::NamedData(_) => {
                 counters
                     .named_streams_extracted
                     .fetch_add(copies, Ordering::Relaxed);
+                let written = blob_size * copies;
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(blob_size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                if !bytes_already_reported {
+                    reporter.add_bytes(written, 0);
+                }
             }
             TargetStreamKind::ReparsePoint => {
                 let raw = mem_buf.unwrap_or(&[]);
@@ -1885,6 +2017,7 @@ fn finalize_blob_outputs(
                     let pd = &plan.planned_dentries[pi];
                     apply_reparse_payload(root, &pd.rel_path_utf16, inode, raw, plan, options, counters)?;
                 }
+                reporter.add_files(copies);
             }
             TargetStreamKind::EfsRawData => {
                 let raw = mem_buf.unwrap_or(&[]);
@@ -1895,15 +2028,24 @@ fn finalize_blob_outputs(
                 }
                 if !is_dir {
                     counters.files_extracted.fetch_add(copies, Ordering::Relaxed);
+                    reporter.add_files(copies);
                 }
+                let written = blob_size * copies;
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(blob_size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                if !bytes_already_reported {
+                    reporter.add_bytes(written, 0);
+                }
             }
         }
     }
 
     counters.unique_blob_bytes.fetch_add(blob_size, Ordering::Relaxed);
+    if !bytes_already_reported {
+        reporter.add_bytes(0, blob_size);
+    }
+    reporter.maybe_emit(ApplyPhase::ExtractingData)?;
     Ok(())
 }
 
@@ -1918,8 +2060,29 @@ fn extract_non_solid_job(
     options: &ApplyOptions,
     dec: &mut MsCompressDecompressor,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
+    reporter.check_cancelled()?;
     let blob_size = job.spec.uncompressed_size;
+    let data_copies: u64 = job
+        .targets
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                TargetStreamKind::UnnamedData
+                    | TargetStreamKind::NamedData(_)
+                    | TargetStreamKind::EfsRawData
+            )
+        })
+        .map(|t| {
+            if features.hard_links {
+                1u64
+            } else {
+                t.alias_plan_idxs.len() as u64
+            }
+        })
+        .sum();
     let (open_handles, overflow, need_rp, need_efs) = prepare_blob_outputs(
         &job.targets,
         blob_size,
@@ -1933,6 +2096,7 @@ fn extract_non_solid_job(
     let mut mem_buf = (need_rp || need_efs).then(Vec::new);
 
     stream_non_solid_resource_with(archive.source(), &job.spec, dec, |off, chunk| {
+        reporter.check_cancelled()?;
         if let Some(h) = &mut hasher {
             h.update(chunk);
         }
@@ -1948,6 +2112,8 @@ fn extract_non_solid_job(
                 nt_write_all_at(oh.handle.as_raw(), chunk, off, &oh.rel_utf16)?;
             }
         }
+        reporter.add_bytes(chunk.len() as u64 * data_copies, chunk.len() as u64);
+        reporter.maybe_emit(ApplyPhase::ExtractingData)?;
         Ok(())
     })?;
 
@@ -1974,6 +2140,8 @@ fn extract_non_solid_job(
         features,
         options,
         counters,
+        reporter,
+        true,
     )
 }
 
@@ -1987,13 +2155,14 @@ fn extract_non_solid_phase(
     options: &ApplyOptions,
     eff_threads: usize,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
     let ns_count = plan.non_solid_jobs.len();
     if eff_threads <= 1 || ns_count <= 1 {
         let mut dec = MsCompressDecompressor::new();
         for job in &plan.non_solid_jobs {
             extract_non_solid_job(
-                archive, job, root, plan, metadata, features, options, &mut dec, counters,
+                archive, job, root, plan, metadata, features, options, &mut dec, counters, reporter,
             )?;
         }
         return Ok(());
@@ -2007,7 +2176,7 @@ fn extract_non_solid_phase(
         for _ in 0..workers {
             handles.push(s.spawn(|| -> Result<()> {
                 let mut dec = MsCompressDecompressor::new();
-                while !abort.load(Ordering::Relaxed) {
+                while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                     let idx = next_ns.fetch_add(1, Ordering::Relaxed);
                     if idx >= ns_count {
                         break;
@@ -2022,11 +2191,13 @@ fn extract_non_solid_phase(
                         options,
                         &mut dec,
                         counters,
+                        reporter,
                     ) {
                         abort.store(true, Ordering::Relaxed);
                         return Err(e);
                     }
                 }
+                reporter.check_cancelled()?;
                 Ok(())
             }));
         }
@@ -2048,7 +2219,9 @@ fn extract_in_memory_solid_blob(
     features: SupportedFeatures,
     options: &ApplyOptions,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
+    reporter.check_cancelled()?;
     if options.verify_hashes {
         let actual: [u8; 20] = Sha1::digest(data).into();
         if actual != job.hash {
@@ -2088,10 +2261,13 @@ fn extract_in_memory_solid_blob(
                         nt_write_all_at(oh.handle.as_raw(), data, 0, &oh.rel_utf16)?;
                     }
                 }
+                let written = job.size * copies;
                 counters.files_extracted.fetch_add(copies, Ordering::Relaxed);
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(job.size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                reporter.add_files(copies);
+                reporter.add_bytes(written, 0);
             }
             TargetStreamKind::NamedData(sname) => {
                 for &pi in aliases {
@@ -2106,18 +2282,21 @@ fn extract_in_memory_solid_blob(
                         nt_write_all_at(oh.handle.as_raw(), data, 0, &oh.rel_utf16)?;
                     }
                 }
+                let written = job.size * copies;
                 counters
                     .named_streams_extracted
                     .fetch_add(copies, Ordering::Relaxed);
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(job.size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                reporter.add_bytes(written, 0);
             }
             TargetStreamKind::ReparsePoint => {
                 for &pi in aliases {
                     let pd = &plan.planned_dentries[pi];
                     apply_reparse_payload(root, &pd.rel_path_utf16, inode, data, plan, options, counters)?;
                 }
+                reporter.add_files(copies);
             }
             TargetStreamKind::EfsRawData => {
                 let is_dir = inode.has_directory_attr();
@@ -2127,15 +2306,19 @@ fn extract_in_memory_solid_blob(
                 }
                 if !is_dir {
                     counters.files_extracted.fetch_add(copies, Ordering::Relaxed);
+                    reporter.add_files(copies);
                 }
+                let written = job.size * copies;
                 counters
                     .uncompressed_bytes_written
-                    .fetch_add(job.size * copies, Ordering::Relaxed);
+                    .fetch_add(written, Ordering::Relaxed);
+                reporter.add_bytes(written, 0);
             }
         }
     }
 
     counters.unique_blob_bytes.fetch_add(job.size, Ordering::Relaxed);
+    reporter.add_bytes(0, job.size);
     Ok(())
 }
 
@@ -2149,8 +2332,10 @@ fn extract_solid_phase(
     options: &ApplyOptions,
     eff_threads: usize,
     counters: &BlobCounters,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
     for splan in &plan.solid_resources {
+        reporter.check_cancelled()?;
         let cs = splan.spec.chunk_size.max(1) as usize;
         let max_in_flight = options
             .max_solid_in_flight
@@ -2175,6 +2360,7 @@ fn extract_solid_phase(
             max_in_flight,
             Some(&splan.needed_chunks),
             |_chunk_idx, chunk_start, chunk_data| {
+                reporter.check_cancelled()?;
                 let chunk_end = chunk_start + chunk_data.len() as u64;
                 let mut contained: Vec<&SolidBlobJob> = Vec::new();
 
@@ -2227,6 +2413,8 @@ fn extract_solid_phase(
                             features,
                             options,
                             counters,
+                            reporter,
+                            false,
                         )?;
                     } else {
                         still_active.push(act);
@@ -2288,6 +2476,7 @@ fn extract_solid_phase(
                 let fanout = eff_threads.min(8).min(contained.len());
                 if fanout <= 1 || contained.len() < 4 {
                     for job in contained {
+                        reporter.check_cancelled()?;
                         let rel_s = (job.offset_in_res - chunk_start) as usize;
                         let rel_e = rel_s + job.size as usize;
                         extract_in_memory_solid_blob(
@@ -2299,7 +2488,9 @@ fn extract_solid_phase(
                             features,
                             options,
                             counters,
+                            reporter,
                         )?;
+                        reporter.maybe_emit(ApplyPhase::ExtractingData)?;
                     }
                 } else {
                     let next_c = AtomicUsize::new(0);
@@ -2309,7 +2500,7 @@ fn extract_solid_phase(
                         let mut handles = Vec::with_capacity(fanout);
                         for _ in 0..fanout {
                             handles.push(s.spawn(|| -> Result<()> {
-                                while !abort.load(Ordering::Relaxed) {
+                                while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                                     let idx = next_c.fetch_add(1, Ordering::Relaxed);
                                     if idx >= c_ref.len() {
                                         break;
@@ -2326,11 +2517,17 @@ fn extract_solid_phase(
                                         features,
                                         options,
                                         counters,
+                                        reporter,
                                     ) {
                                         abort.store(true, Ordering::Relaxed);
                                         return Err(e);
                                     }
+                                    if let Err(e) = reporter.maybe_emit(ApplyPhase::ExtractingData) {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(e);
+                                    }
                                 }
+                                reporter.check_cancelled()?;
                                 Ok(())
                             }));
                         }
@@ -2342,6 +2539,7 @@ fn extract_solid_phase(
                     })?;
                 }
 
+                reporter.maybe_emit(ApplyPhase::ExtractingData)?;
                 Ok(())
             },
         )?;

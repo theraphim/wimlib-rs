@@ -19,6 +19,7 @@ use crate::resource::{stream_non_solid_resource_with, stream_solid_resource_filt
 use crate::tagged_items::is_linux_security_xattr;
 
 use super::plan::{ApplyPlan, NonSolidJob, SolidBlobJob, StreamTarget, SupportedFeatures, TargetStreamKind};
+use super::progress::{ApplyPhase, ProgressReporter};
 use super::sparse::write_sparse_chunks;
 use super::{ApplyOptions, ApplyStats};
 
@@ -47,18 +48,64 @@ pub fn unix_supported_features(options: &ApplyOptions) -> SupportedFeatures {
     }
 }
 
-pub fn apply_unix(
+fn unix_plan_totals(plan: &ApplyPlan) -> (u64, u64, u64, u64) {
+    let dirs_total = plan.dir_plan_idxs.len() as u64;
+    let mut files_total = plan
+        .empty_nondir_inodes
+        .iter()
+        .filter(|&&i| plan.inode_primary_alias[i].is_some())
+        .count() as u64;
+    let mut bytes_total = 0u64;
+    let mut unique_bytes_total = 0u64;
+
+    let mut accum = |size: u64, targets: &[StreamTarget]| {
+        if size == 0 {
+            return;
+        }
+        unique_bytes_total += size;
+        for t in targets {
+            match t.kind {
+                TargetStreamKind::UnnamedData => {
+                    files_total += 1;
+                    bytes_total += size * t.alias_plan_idxs.len() as u64;
+                }
+                TargetStreamKind::ReparsePoint => {
+                    files_total += 1;
+                }
+                TargetStreamKind::NamedData(_) | TargetStreamKind::EfsRawData => {}
+            }
+        }
+    };
+
+    for job in &plan.non_solid_jobs {
+        accum(job.spec.uncompressed_size, &job.targets);
+    }
+    for splan in &plan.solid_resources {
+        for job in &splan.blobs {
+            accum(job.size, &job.targets);
+        }
+    }
+
+    (dirs_total, files_total, bytes_total, unique_bytes_total)
+}
+
+pub(crate) fn apply_unix(
     archive: &WimArchive,
     image_index: u32,
     metadata: &ImageMetadata,
     metadata_time: std::time::Duration,
     target_dir: &Path,
     options: &ApplyOptions,
+    reporter: &mut ProgressReporter,
 ) -> Result<ApplyStats> {
+    reporter.emit_phase(ApplyPhase::Planning)?;
     let features = unix_supported_features(options);
     let t_plan = Instant::now();
     let plan = ApplyPlan::build(archive, metadata, features, options)?;
     let plan_time = t_plan.elapsed();
+
+    let (dirs_total, files_total, bytes_total, unique_bytes_total) = unix_plan_totals(&plan);
+    reporter.set_totals(dirs_total, files_total, bytes_total, unique_bytes_total);
 
     let eff_threads = if options.threads == 0 {
         std::thread::available_parallelism()
@@ -85,12 +132,16 @@ pub fn apply_unix(
     };
 
     // Phase 1: create directories top-down and empty/special files.
+    reporter.emit_phase(ApplyPhase::CreatingTree)?;
     let t_tree = Instant::now();
     for &plan_idx in &plan.dir_plan_idxs {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[plan_idx];
         let dir_path = target_dir.join(&pd.rel_path_unix);
         mkdir_replace(&dir_path)?;
         stats.dirs_created += 1;
+        reporter.add_dirs(1);
+        reporter.maybe_emit(ApplyPhase::CreatingTree)?;
     }
 
     let empty_counter = AtomicUsize::new(0);
@@ -100,10 +151,13 @@ pub fn apply_unix(
 
     if special_workers <= 1 || plan.empty_nondir_inodes.len() < 64 {
         for &inode_idx in &plan.empty_nondir_inodes {
+            reporter.check_cancelled()?;
             let (created, links) =
                 create_empty_or_special_inode(target_dir, &plan, metadata, inode_idx, options)?;
             empty_files_created.fetch_add(created, Ordering::Relaxed);
             hard_links_created.fetch_add(links, Ordering::Relaxed);
+            reporter.add_files(created);
+            reporter.maybe_emit(ApplyPhase::CreatingTree)?;
         }
     } else {
         std::thread::scope(|s| -> Result<()> {
@@ -111,6 +165,7 @@ pub fn apply_unix(
             for _ in 0..special_workers {
                 handles.push(s.spawn(|| -> Result<()> {
                     loop {
+                        reporter.check_cancelled()?;
                         let idx = empty_counter.fetch_add(1, Ordering::Relaxed);
                         if idx >= plan.empty_nondir_inodes.len() {
                             break;
@@ -125,6 +180,8 @@ pub fn apply_unix(
                         )?;
                         empty_files_created.fetch_add(created, Ordering::Relaxed);
                         hard_links_created.fetch_add(links, Ordering::Relaxed);
+                        reporter.add_files(created);
+                        reporter.maybe_emit(ApplyPhase::CreatingTree)?;
                     }
                     Ok(())
                 }));
@@ -147,6 +204,7 @@ pub fn apply_unix(
     stats.create_tree_time = t_tree.elapsed();
 
     // Phase 2: extract non-solid and solid blobs.
+    reporter.emit_phase(ApplyPhase::ExtractingData)?;
     let t_extract = Instant::now();
     let files_extracted = AtomicU64::new(0);
     let hl_extracted = AtomicU64::new(0);
@@ -175,6 +233,7 @@ pub fn apply_unix(
                 &bytes_written,
                 &unique_blob_bytes,
                 &symlink_failures,
+                reporter,
             )?;
         }
     } else {
@@ -186,7 +245,7 @@ pub fn apply_unix(
             for _ in 0..ns_workers {
                 handles.push(s.spawn(|| -> Result<()> {
                     let mut dec = MsCompressDecompressor::new();
-                    while !abort.load(Ordering::Relaxed) {
+                    while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                         let idx = next_ns.fetch_add(1, Ordering::Relaxed);
                         if idx >= ns_count {
                             break;
@@ -206,11 +265,13 @@ pub fn apply_unix(
                             &bytes_written,
                             &unique_blob_bytes,
                             &symlink_failures,
+                            reporter,
                         ) {
                             abort.store(true, Ordering::Relaxed);
                             return Err(e);
                         }
                     }
+                    reporter.check_cancelled()?;
                     Ok(())
                 }));
             }
@@ -224,6 +285,7 @@ pub fn apply_unix(
 
     // Phase 2b: solid resources (parallel decompression + chunk fan-out writes).
     for splan in &plan.solid_resources {
+        reporter.check_cancelled()?;
         let cs = splan.spec.chunk_size.max(1) as usize;
         let max_in_flight = options
             .max_solid_in_flight
@@ -249,6 +311,7 @@ pub fn apply_unix(
             max_in_flight,
             Some(&splan.needed_chunks),
             |_chunk_idx, chunk_start, chunk_data| {
+                reporter.check_cancelled()?;
                 let chunk_end = chunk_start + chunk_data.len() as u64;
                 let mut contained: Vec<&SolidBlobJob> = Vec::new();
 
@@ -311,6 +374,8 @@ pub fn apply_unix(
                             &bytes_written,
                             &unique_blob_bytes,
                             &symlink_failures,
+                            reporter,
+                            false,
                         )?;
                     } else {
                         still_active.push(act);
@@ -403,6 +468,7 @@ pub fn apply_unix(
                 let fanout = eff_threads.min(8).min(contained.len());
                 if fanout <= 1 || contained.len() < 4 {
                     for job in contained {
+                        reporter.check_cancelled()?;
                         let rel_s = (job.offset_in_res - chunk_start) as usize;
                         let rel_e = rel_s + job.size as usize;
                         extract_in_memory_blob(
@@ -419,7 +485,9 @@ pub fn apply_unix(
                             &bytes_written,
                             &unique_blob_bytes,
                             &symlink_failures,
+                            reporter,
                         )?;
+                        reporter.maybe_emit(ApplyPhase::ExtractingData)?;
                     }
                 } else {
                     let next_c = AtomicUsize::new(0);
@@ -429,7 +497,7 @@ pub fn apply_unix(
                         let mut handles = Vec::with_capacity(fanout);
                         for _ in 0..fanout {
                             handles.push(s.spawn(|| -> Result<()> {
-                                while !abort.load(Ordering::Relaxed) {
+                                while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                                     let idx = next_c.fetch_add(1, Ordering::Relaxed);
                                     if idx >= c_ref.len() {
                                         break;
@@ -451,11 +519,17 @@ pub fn apply_unix(
                                         &bytes_written,
                                         &unique_blob_bytes,
                                         &symlink_failures,
+                                        reporter,
                                     ) {
                                         abort.store(true, Ordering::Relaxed);
                                         return Err(e);
                                     }
+                                    if let Err(e) = reporter.maybe_emit(ApplyPhase::ExtractingData) {
+                                        abort.store(true, Ordering::Relaxed);
+                                        return Err(e);
+                                    }
                                 }
+                                reporter.check_cancelled()?;
                                 Ok(())
                             }));
                         }
@@ -467,6 +541,7 @@ pub fn apply_unix(
                     })?;
                 }
 
+                reporter.maybe_emit(ApplyPhase::ExtractingData)?;
                 Ok(())
             },
         )?;
@@ -485,17 +560,21 @@ pub fn apply_unix(
     stats.extract_time = t_extract.elapsed();
 
     // Phase 3: apply directory metadata in reverse pre-order (bottom-up).
+    reporter.emit_phase(ApplyPhase::ApplyingMetadata)?;
     let t_meta = Instant::now();
     for &plan_idx in plan.dir_plan_idxs.iter().rev() {
+        reporter.check_cancelled()?;
         let pd = &plan.planned_dentries[plan_idx];
         let inode = &metadata.inodes[pd.inode_idx];
         let dir_path = target_dir.join(&pd.rel_path_unix);
         apply_unix_metadata_path(&dir_path, inode, false, options)?;
+        reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
     }
     if let Some(root_inode_idx) = plan.root_inode_idx {
         apply_unix_metadata_path(target_dir, &metadata.inodes[root_inode_idx], false, options)?;
     }
     stats.metadata_apply_time = t_meta.elapsed();
+    reporter.emit_phase(ApplyPhase::Done)?;
 
     Ok(stats)
 }
@@ -566,11 +645,19 @@ fn extract_non_solid_job(
     bytes_written: &AtomicU64,
     unique_blob_bytes: &AtomicU64,
     symlink_failures: &AtomicU64,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
+    reporter.check_cancelled()?;
     let has_reparse = job
         .targets
         .iter()
         .any(|t| matches!(t.kind, TargetStreamKind::ReparsePoint));
+    let data_copies: u64 = job
+        .targets
+        .iter()
+        .filter(|t| matches!(t.kind, TargetStreamKind::UnnamedData))
+        .map(|t| t.alias_plan_idxs.len() as u64)
+        .sum();
 
     let mut data_files = Vec::new();
     let mut overflow_targets = Vec::new();
@@ -602,6 +689,7 @@ fn extract_non_solid_job(
     let mut reparse_buf = has_reparse.then(Vec::new);
 
     stream_non_solid_resource_with(archive.source(), &job.spec, dec, |off, chunk| {
+        reporter.check_cancelled()?;
         if let Some(h) = &mut hasher {
             h.update(chunk);
         }
@@ -620,6 +708,8 @@ fn extract_non_solid_job(
                 fd.write_all_at(chunk, off)?;
             }
         }
+        reporter.add_bytes(chunk.len() as u64 * data_copies, chunk.len() as u64);
+        reporter.maybe_emit(ApplyPhase::ExtractingData)?;
         Ok(())
     })?;
 
@@ -652,6 +742,8 @@ fn extract_non_solid_job(
         bytes_written,
         unique_blob_bytes,
         symlink_failures,
+        reporter,
+        true,
     )
 }
 
@@ -670,7 +762,9 @@ fn extract_in_memory_blob(
     bytes_written: &AtomicU64,
     unique_blob_bytes: &AtomicU64,
     symlink_failures: &AtomicU64,
+    reporter: &ProgressReporter,
 ) -> Result<()> {
+    reporter.check_cancelled()?;
     if options.verify_hashes {
         let actual: [u8; 20] = Sha1::digest(data).into();
         if actual != job.hash {
@@ -683,6 +777,7 @@ fn extract_in_memory_blob(
     }
 
     unique_blob_bytes.fetch_add(job.size, Ordering::Relaxed);
+    reporter.add_bytes(0, job.size);
     for target in &job.targets {
         let inode = &metadata.inodes[target.inode_idx];
         let primary = &plan.planned_dentries[target.primary_plan_idx];
@@ -708,8 +803,11 @@ fn extract_in_memory_blob(
                         hl_extracted.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                let written = job.size * target.alias_plan_idxs.len() as u64;
                 files_extracted.fetch_add(1, Ordering::Relaxed);
-                bytes_written.fetch_add(job.size * target.alias_plan_idxs.len() as u64, Ordering::Relaxed);
+                bytes_written.fetch_add(written, Ordering::Relaxed);
+                reporter.add_files(1);
+                reporter.add_bytes(written, 0);
             }
             TargetStreamKind::ReparsePoint => {
                 apply_unix_symlink_target(
@@ -724,6 +822,7 @@ fn extract_in_memory_blob(
                     hl_extracted,
                     symlink_failures,
                 )?;
+                reporter.add_files(1);
             }
             TargetStreamKind::NamedData(_) | TargetStreamKind::EfsRawData => {}
         }
@@ -750,8 +849,13 @@ fn finish_blob_targets(
     bytes_written: &AtomicU64,
     unique_blob_bytes: &AtomicU64,
     symlink_failures: &AtomicU64,
+    reporter: &ProgressReporter,
+    bytes_already_reported: bool,
 ) -> Result<()> {
     unique_blob_bytes.fetch_add(blob_size, Ordering::Relaxed);
+    if !bytes_already_reported {
+        reporter.add_bytes(0, blob_size);
+    }
 
     for (t_idx, fd, _path) in data_files {
         let target = &targets[t_idx];
@@ -761,8 +865,13 @@ fn finish_blob_targets(
         }
         apply_unix_metadata_fd(&fd, inode, options)?;
         drop(fd);
+        let written = blob_size * target.alias_plan_idxs.len() as u64;
         files_extracted.fetch_add(1, Ordering::Relaxed);
-        bytes_written.fetch_add(blob_size * target.alias_plan_idxs.len() as u64, Ordering::Relaxed);
+        bytes_written.fetch_add(written, Ordering::Relaxed);
+        reporter.add_files(1);
+        if !bytes_already_reported {
+            reporter.add_bytes(written, 0);
+        }
     }
 
     if !overflow_targets.is_empty() {
@@ -781,8 +890,13 @@ fn finish_blob_targets(
                     hl_extracted.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let written = blob_size * target.alias_plan_idxs.len() as u64;
             files_extracted.fetch_add(1, Ordering::Relaxed);
-            bytes_written.fetch_add(blob_size * target.alias_plan_idxs.len() as u64, Ordering::Relaxed);
+            bytes_written.fetch_add(written, Ordering::Relaxed);
+            reporter.add_files(1);
+            if !bytes_already_reported {
+                reporter.add_bytes(written, 0);
+            }
         }
     }
 
@@ -802,10 +916,12 @@ fn finish_blob_targets(
                     hl_extracted,
                     symlink_failures,
                 )?;
+                reporter.add_files(1);
             }
         }
     }
 
+    reporter.maybe_emit(ApplyPhase::ExtractingData)?;
     Ok(())
 }
 

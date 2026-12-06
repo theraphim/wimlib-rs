@@ -683,3 +683,85 @@ fn milestone5_unix_apply_symlinks_rpfix_and_sparse() {
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn milestone6_apply_progress_and_cancellation() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use wim_core::{ApplyPhase, ApplyProgress, ProgressAction, apply_image};
+
+    let wim_path = Path::new("/data/unsorted/sgu/tftpboot/Boot/boot.10.x86_64.default.wim");
+    let fallback = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims/longpaths.wim");
+    let src = if wim_path.exists() {
+        wim_path
+    } else if fallback.exists() {
+        fallback
+    } else {
+        return;
+    };
+
+    let archive = WimArchive::open_file(src).unwrap();
+    let base_tmp = std::env::temp_dir().join(format!("wimrs_m6_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_tmp);
+
+    // 1. Verify full phase sequence + exact final totals.
+    let events: Arc<Mutex<Vec<ApplyProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let out_ok = base_tmp.join("ok");
+    let stats = apply_image(
+        &archive,
+        1,
+        &out_ok,
+        &ApplyOptions {
+            progress_interval: Duration::from_millis(20),
+            progress: Some(Arc::new(move |p: &ApplyProgress| {
+                events_cb.lock().unwrap().push(p.clone());
+                ProgressAction::Continue
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let recorded = events.lock().unwrap();
+    let phases: Vec<ApplyPhase> = recorded.iter().map(|e| e.phase).collect();
+    assert_eq!(phases.first().copied(), Some(ApplyPhase::ReadingMetadata));
+    assert!(phases.contains(&ApplyPhase::Planning));
+    assert!(phases.contains(&ApplyPhase::CreatingTree));
+    assert!(phases.contains(&ApplyPhase::ExtractingData));
+    assert!(phases.contains(&ApplyPhase::ApplyingMetadata));
+    assert_eq!(phases.last().copied(), Some(ApplyPhase::Done));
+
+    let last = recorded.last().unwrap();
+    assert_eq!(last.dirs_created, stats.dirs_created);
+    assert_eq!(last.dirs_created, last.dirs_total);
+    assert_eq!(last.files_extracted, last.files_total);
+    assert_eq!(last.bytes_written, stats.uncompressed_bytes_written);
+    assert_eq!(last.bytes_written, last.bytes_total);
+    assert_eq!(last.unique_bytes_read, stats.unique_blob_bytes);
+    assert_eq!(last.unique_bytes_read, last.unique_bytes_total);
+    drop(recorded);
+
+    // 2. Verify cancellation returns WimError::Cancelled cleanly.
+    let out_cancel = base_tmp.join("cancel");
+    let res = apply_image(
+        &archive,
+        1,
+        &out_cancel,
+        &ApplyOptions {
+            progress_interval: Duration::from_millis(1),
+            progress: Some(Arc::new(|p: &ApplyProgress| {
+                if p.phase == ApplyPhase::CreatingTree || p.phase == ApplyPhase::ExtractingData {
+                    ProgressAction::Cancel
+                } else {
+                    ProgressAction::Continue
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(res, Err(WimError::Cancelled)), "got {res:?}");
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use wim_core::metadata::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
@@ -17,9 +18,17 @@ use wim_core::reparse::{
     IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF,
 };
 use wim_core::{
-    ApplyOptions, Inode, StreamEntry, WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimArchive,
-    WindowsArch, apply_image, verify_archive,
+    ApplyOptions, ApplyPhase, ApplyProgress, Inode, ProgressAction, ProgressCallback, StreamEntry,
+    WIM_VERSION_DEFAULT, WIM_VERSION_SOLID, WimArchive, WindowsArch, apply_image, verify_archive,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ProgressMode {
+    Auto,
+    Bar,
+    Json,
+    None,
+}
 
 #[derive(Parser)]
 #[command(name = "wimrs", about = "Pure-Rust WIM/ESD inspector and verifier")]
@@ -98,6 +107,9 @@ enum Command {
         /// Do not restore timestamps
         #[arg(long)]
         no_timestamps: bool,
+        /// Progress reporting mode on stderr
+        #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
+        progress: ProgressMode,
     },
 }
 
@@ -127,30 +139,51 @@ fn main() -> Result<()> {
             unix_data,
             no_verify,
             no_timestamps,
-        } => cmd_apply(
-            &file,
-            &image,
-            &target_dir,
-            ApplyOptions {
-                threads,
-                verify_hashes: !no_verify,
-                rpfix: if rpfix {
-                    Some(true)
-                } else if norpfix {
-                    Some(false)
-                } else {
-                    None
+            progress,
+        } => {
+            let effective_mode = match progress {
+                ProgressMode::Auto => {
+                    if std::io::stderr().is_terminal() {
+                        ProgressMode::Bar
+                    } else {
+                        ProgressMode::None
+                    }
+                }
+                other => other,
+            };
+            let t_prog = Instant::now();
+            let progress_cb = make_cli_progress_callback(effective_mode, t_prog);
+            let res = cmd_apply(
+                &file,
+                &image,
+                &target_dir,
+                ApplyOptions {
+                    threads,
+                    verify_hashes: !no_verify,
+                    rpfix: if rpfix {
+                        Some(true)
+                    } else if norpfix {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    no_acls,
+                    strict_acls,
+                    strict_symlinks,
+                    strict_short_names,
+                    strict_timestamps,
+                    unix_data,
+                    preserve_timestamps: !no_timestamps,
+                    max_solid_in_flight: None,
+                    progress: progress_cb,
+                    progress_interval: Duration::from_millis(100),
                 },
-                no_acls,
-                strict_acls,
-                strict_symlinks,
-                strict_short_names,
-                strict_timestamps,
-                unix_data,
-                preserve_timestamps: !no_timestamps,
-                max_solid_in_flight: None,
-            },
-        ),
+            );
+            if effective_mode == ProgressMode::Bar {
+                let _ = writeln!(std::io::stderr());
+            }
+            res
+        }
     }
 }
 
@@ -696,6 +729,76 @@ fn format_filetime_utc(ft: u64) -> String {
 
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn progress_percent(p: &ApplyProgress) -> f64 {
+    if p.bytes_total > 0 {
+        (p.bytes_written.min(p.bytes_total) as f64 * 100.0) / p.bytes_total as f64
+    } else if p.files_total > 0 {
+        (p.files_extracted.min(p.files_total) as f64 * 100.0) / p.files_total as f64
+    } else if p.dirs_total > 0 {
+        (p.dirs_created.min(p.dirs_total) as f64 * 100.0) / p.dirs_total as f64
+    } else if p.phase == ApplyPhase::Done {
+        100.0
+    } else {
+        0.0
+    }
+}
+
+fn make_cli_progress_callback(mode: ProgressMode, start: Instant) -> Option<ProgressCallback> {
+    match mode {
+        ProgressMode::None | ProgressMode::Auto => None,
+        ProgressMode::Bar => Some(Arc::new(move |p: &ApplyProgress| {
+            let pct = progress_percent(p);
+            let elapsed = start.elapsed().as_secs_f64();
+            let rate = if elapsed > 0.0 {
+                mib(p.bytes_written) / elapsed
+            } else {
+                0.0
+            };
+            let mut err = std::io::stderr().lock();
+            let _ = write!(
+                err,
+                "\r\x1b[2K[{}] {:5.1}%  {:.1}/{:.1} MiB  files={}/{}  {:.1} MiB/s",
+                p.phase.as_str(),
+                pct,
+                mib(p.bytes_written),
+                mib(p.bytes_total),
+                p.files_extracted,
+                p.files_total,
+                rate
+            );
+            let _ = err.flush();
+            ProgressAction::Continue
+        })),
+        ProgressMode::Json => Some(Arc::new(move |p: &ApplyProgress| {
+            let pct = progress_percent(p);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let rate = if elapsed_ms > 0 {
+                mib(p.bytes_written) / (elapsed_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "{{\"phase\":\"{}\",\"percent\":{:.2},\"dirs_created\":{},\"dirs_total\":{},\"files_extracted\":{},\"files_total\":{},\"bytes_written\":{},\"bytes_total\":{},\"unique_bytes_read\":{},\"unique_bytes_total\":{},\"elapsed_ms\":{},\"mib_per_sec\":{:.2}}}",
+                p.phase.as_str(),
+                pct,
+                p.dirs_created,
+                p.dirs_total,
+                p.files_extracted,
+                p.files_total,
+                p.bytes_written,
+                p.bytes_total,
+                p.unique_bytes_read,
+                p.unique_bytes_total,
+                elapsed_ms,
+                rate
+            );
+            ProgressAction::Continue
+        })),
+    }
 }
 
 fn cmd_apply(

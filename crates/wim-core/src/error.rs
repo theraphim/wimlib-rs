@@ -60,6 +60,9 @@ pub enum WimError {
     #[error("image extraction error: {0}")]
     Apply(String),
 
+    #[error("operation cancelled")]
+    Cancelled,
+
     #[error("SHA-1 mismatch ({context}): expected {expected}, got {actual}", expected = HexDigest(*.expected), actual = HexDigest(*.actual))]
     HashMismatch {
         expected: [u8; 20],

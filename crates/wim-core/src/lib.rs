@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 
-pub use apply::{ApplyOptions, ApplyStats, ApplyWarnings, apply_image};
+pub use apply::{
+    ApplyOptions, ApplyPhase, ApplyProgress, ApplyStats, ApplyWarnings, ProgressAction,
+    ProgressCallback, apply_image,
+};
 pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, SolidResource};
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};
 pub use error::{Result, WimError};

@@ -1,24 +1,28 @@
 pub mod plan;
+pub mod progress;
 pub mod sparse;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::WimArchive;
-use crate::error::{Result, WimError};
+use crate::error::Result;
 
 pub use plan::{
     ApplyPlan, NonSolidJob, PlannedDentry, SolidBlobJob, SolidResourcePlan, StreamTarget,
     SupportedFeatures, TargetStreamKind,
 };
+pub use progress::{ApplyPhase, ApplyProgress, ProgressAction, ProgressCallback};
+use progress::ProgressReporter;
 pub use sparse::{SPARSE_UNIT, write_sparse_chunks};
 
 /// Options controlling image extraction (`apply`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApplyOptions {
     /// Worker threads for decompression and parallel I/O (`0` = all available CPUs).
     pub threads: usize,
@@ -42,6 +46,30 @@ pub struct ApplyOptions {
     pub preserve_timestamps: bool,
     /// Optional cap on concurrent in-flight solid chunks in memory.
     pub max_solid_in_flight: Option<usize>,
+    /// Optional progress and cancellation callback.
+    pub progress: Option<ProgressCallback>,
+    /// Minimum interval between periodic in-phase progress notifications (`100ms` by default).
+    pub progress_interval: Duration,
+}
+
+impl fmt::Debug for ApplyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApplyOptions")
+            .field("threads", &self.threads)
+            .field("verify_hashes", &self.verify_hashes)
+            .field("rpfix", &self.rpfix)
+            .field("no_acls", &self.no_acls)
+            .field("strict_acls", &self.strict_acls)
+            .field("strict_symlinks", &self.strict_symlinks)
+            .field("strict_short_names", &self.strict_short_names)
+            .field("strict_timestamps", &self.strict_timestamps)
+            .field("unix_data", &self.unix_data)
+            .field("preserve_timestamps", &self.preserve_timestamps)
+            .field("max_solid_in_flight", &self.max_solid_in_flight)
+            .field("progress", &self.progress.is_some())
+            .field("progress_interval", &self.progress_interval)
+            .finish()
+    }
 }
 
 impl Default for ApplyOptions {
@@ -58,6 +86,8 @@ impl Default for ApplyOptions {
             unix_data: false,
             preserve_timestamps: true,
             max_solid_in_flight: None,
+            progress: None,
+            progress_interval: Duration::from_millis(100),
         }
     }
 }
@@ -66,7 +96,7 @@ impl ApplyOptions {
     /// Validates mutually exclusive option flags before opening metadata.
     pub fn validate(&self) -> Result<()> {
         if self.no_acls && self.strict_acls {
-            return Err(WimError::Apply(
+            return Err(crate::error::WimError::Apply(
                 "--no-acls and --strict-acls cannot be used together".into(),
             ));
         }
@@ -125,6 +155,9 @@ pub fn apply_image(
 ) -> Result<ApplyStats> {
     options.validate()?;
     let target_dir = target_dir.as_ref();
+    let mut reporter = ProgressReporter::new(options.progress.clone(), options.progress_interval);
+    reporter.emit_phase(ApplyPhase::ReadingMetadata)?;
+
     let t_meta = Instant::now();
     let metadata = archive.read_image_metadata(image_index)?;
     let metadata_time = t_meta.elapsed();
@@ -138,6 +171,7 @@ pub fn apply_image(
             metadata_time,
             target_dir,
             options,
+            &mut reporter,
         )
     }
 
@@ -150,13 +184,14 @@ pub fn apply_image(
             metadata_time,
             target_dir,
             options,
+            &mut reporter,
         )
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target_dir, metadata, metadata_time);
-        Err(WimError::UnsupportedFeature(
+        let _ = (target_dir, metadata, metadata_time, &mut reporter);
+        Err(crate::error::WimError::UnsupportedFeature(
             "target extraction backend is not implemented for this platform".into(),
         ))
     }
