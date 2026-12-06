@@ -760,6 +760,20 @@ pub fn is_valid_dentry_component_windows(name: &[u16]) -> bool {
     })
 }
 
+/// Returns `true` if two UTF-16LE filenames are equal under NTFS `$UpCase` case-folding.
+pub fn eq_utf16_ci(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let up = upcase_table();
+    for i in 0..a.len() {
+        if up[a[i] as usize] != up[b[i] as usize] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Compares two UTF-16LE filenames using wimlib's exact NTFS `$UpCase` collation order.
 pub fn cmp_utf16_wim(a: &[u16], b: &[u16]) -> Ordering {
     let up = upcase_table();

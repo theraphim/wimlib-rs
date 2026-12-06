@@ -17,10 +17,11 @@ use wim_core::resource::{
 use wim_core::security::SecurityTable;
 use wim_core::tagged_items::{parse_old_linux_xattrs, parse_xattrs};
 use wim_core::{
-    CompressionType, MsCompressDecompressor, WimArchive, WimError, WimXml,
-    filetime_to_unix_timespec, is_valid_dentry_component_unix, is_valid_dentry_component_windows,
-    verify_archive,
+    ApplyOptions, CompressionType, Dentry, ImageMetadata, Inode, MsCompressDecompressor,
+    WimArchive, WimError, WimXml, filetime_to_unix_timespec, is_valid_dentry_component_unix,
+    is_valid_dentry_component_windows, verify_archive,
 };
+use wim_core::apply::{ApplyPlan, SupportedFeatures, write_sparse_chunks};
 
 #[test]
 fn resource_header_unpacks_56bit_size_and_flags() {
@@ -381,4 +382,168 @@ fn milestone1_apply_helpers_and_filtered_streams() {
     )
     .unwrap();
     assert_eq!(filtered_chunks, vec![(1, 4, b"BBBB".to_vec())]);
+}
+
+#[test]
+fn milestone2_sparse_writer_and_apply_planner() {
+    // 1. Sparse chunk scanner coalesces contiguous non-zero blocks and skips 4 KiB zeros.
+    let mut writes: Vec<(u64, usize)> = Vec::new();
+    write_sparse_chunks(&vec![0u8; 8192], 100, |off, buf| {
+        writes.push((off, buf.len()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(writes.is_empty());
+
+    let mut data = vec![0u8; 4096 * 4 + 17];
+    data[0..4096].fill(0xAA);
+    data[4096..8192].fill(0xBB);
+    // 8192..12288 stays zero
+    data[12288] = 1;
+    data[4096 * 4 + 16] = 2;
+    let mut regions: Vec<(u64, usize)> = Vec::new();
+    write_sparse_chunks(&data, 64, |off, buf| {
+        regions.push((off, buf.len()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(regions, vec![(64, 8192), (64 + 12288, 4096 + 17)]);
+
+    // 2. ApplyPlan builds against wimlib fixture WIMs (case collisions & long paths).
+    let unix_features = SupportedFeatures {
+        case_sensitive_filenames: true,
+        windows_filename_rules: false,
+        hard_links: true,
+        named_data_streams: false,
+        reparse_points: false,
+        symlink_reparse_points: true,
+        directory_reparse_points: false,
+        security_descriptors: false,
+        dos_attributes: false,
+        short_names: false,
+        sparse_files: true,
+        ntfs_compression: false,
+        object_ids: false,
+        windows_xattrs: false,
+        linux_xattrs: true,
+        unix_data: false,
+        efs: false,
+        timestamps: true,
+    };
+    let win_features = SupportedFeatures {
+        case_sensitive_filenames: false,
+        windows_filename_rules: true,
+        hard_links: true,
+        named_data_streams: true,
+        reparse_points: true,
+        symlink_reparse_points: true,
+        directory_reparse_points: true,
+        security_descriptors: true,
+        dos_attributes: true,
+        short_names: true,
+        sparse_files: true,
+        ntfs_compression: true,
+        object_ids: true,
+        windows_xattrs: true,
+        linux_xattrs: false,
+        unix_data: false,
+        efs: true,
+        timestamps: true,
+    };
+
+    let dup_path = Path::new("/home/stingray/dev/sgu/wimlib/tests/wims/duplicate_names.wim");
+    if dup_path.exists() {
+        let wim = WimArchive::open_file(dup_path).unwrap();
+        let meta = wim.read_image_metadata(1).unwrap();
+        let p_unix =
+            ApplyPlan::build(&wim, &meta, unix_features, &ApplyOptions::default()).unwrap();
+        assert_eq!(p_unix.planned_dentries.len(), 1);
+    }
+
+    // 3. Synthetic tree checks Windows vs Unix case-conflict and illegal-name pruning.
+    let mut hdr_buf = [0u8; WIM_HEADER_SIZE];
+    hdr_buf[0..8].copy_from_slice(WIM_MAGIC);
+    hdr_buf[0x08..0x0C].copy_from_slice(&(WIM_HEADER_SIZE as u32).to_le_bytes());
+    hdr_buf[0x0C..0x10].copy_from_slice(&WIM_VERSION_DEFAULT.to_le_bytes());
+    hdr_buf[0x28..0x2C].copy_from_slice(&[1, 0, 1, 0]);
+    let empty_wim = WimArchive::open(Arc::new(hdr_buf.to_vec())).unwrap();
+
+    let mk_inode = |attrs: u32| Inode {
+        attributes: attrs,
+        security_id: None,
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        ino: 0,
+        nlink: 1,
+        reparse_tag: 0,
+        rp_reserved: 0,
+        rp_flags: 0,
+        streams: Vec::new(),
+        tagged_items: Vec::new(),
+    };
+    let synth_meta = ImageMetadata {
+        security_table: SecurityTable {
+            descriptors: Vec::new(),
+        },
+        inodes: vec![mk_inode(0x10), mk_inode(0x80), mk_inode(0x80), mk_inode(0x80)],
+        dentries: vec![
+            Dentry {
+                name: Vec::new(),
+                short_name: Vec::new(),
+                inode_idx: 0,
+                children: vec![1, 2, 3],
+            },
+            Dentry {
+                name: "Foo".encode_utf16().collect(),
+                short_name: Vec::new(),
+                inode_idx: 1,
+                children: Vec::new(),
+            },
+            Dentry {
+                name: "foo".encode_utf16().collect(),
+                short_name: Vec::new(),
+                inode_idx: 2,
+                children: Vec::new(),
+            },
+            Dentry {
+                name: "bad:name".encode_utf16().collect(),
+                short_name: Vec::new(),
+                inode_idx: 3,
+                children: Vec::new(),
+            },
+        ],
+        root: Some(0),
+    };
+    let s_unix =
+        ApplyPlan::build(&empty_wim, &synth_meta, unix_features, &ApplyOptions::default()).unwrap();
+    let s_win =
+        ApplyPlan::build(&empty_wim, &synth_meta, win_features, &ApplyOptions::default()).unwrap();
+    assert_eq!(s_unix.planned_dentries.len(), 3);
+    assert_eq!(s_unix.warnings.case_conflicts_skipped, 0);
+    assert_eq!(s_unix.warnings.invalid_names_skipped, 0);
+    assert_eq!(s_win.planned_dentries.len(), 1);
+    assert_eq!(s_win.warnings.case_conflicts_skipped, 1);
+    assert_eq!(s_win.warnings.invalid_names_skipped, 1);
+
+    let boot_wim = Path::new("/data/unsorted/sgu/tftpboot/Boot/boot.10.x86_64.default.wim");
+    if boot_wim.exists() {
+        let wim = WimArchive::open_file(boot_wim).unwrap();
+        let meta = wim.read_image_metadata(1).unwrap();
+        let plan = ApplyPlan::build(&wim, &meta, win_features, &ApplyOptions::default()).unwrap();
+        assert!(!plan.dir_plan_idxs.is_empty());
+        assert!(!plan.non_solid_jobs.is_empty());
+        assert!(
+            plan.non_solid_jobs
+                .windows(2)
+                .all(|w| w[0].spec.offset_in_wim <= w[1].spec.offset_in_wim)
+        );
+        // Primary alias picks an alias with a short_name when available.
+        for (i, aliases) in plan.inode_aliases.iter().enumerate() {
+            if aliases.len() > 1 && aliases.iter().any(|&pi| !plan.planned_dentries[pi].short_name.is_empty()) {
+                let prim = plan.inode_primary_alias[i].unwrap();
+                assert!(!plan.planned_dentries[prim].short_name.is_empty());
+            }
+        }
+    }
 }

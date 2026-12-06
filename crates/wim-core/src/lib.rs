@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod blob_table;
 pub mod codec;
 pub mod error;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
 
+pub use apply::{ApplyOptions, ApplyStats, ApplyWarnings, apply_image};
 pub use blob_table::{BlobRef, BlobTable, NonSolidBlobEntry, SolidBlobEntry, SolidResource};
 pub use codec::{CompressionType, Decompressor, MsCompressDecompressor};
 pub use error::{Result, WimError};
