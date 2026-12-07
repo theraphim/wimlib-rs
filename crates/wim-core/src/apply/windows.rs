@@ -2195,7 +2195,7 @@ fn set_short_name_at(
     options: &ApplyOptions,
     short_name_failures: &AtomicU64,
 ) -> Result<()> {
-    if !features.short_names {
+    if options.no_short_names || !features.short_names {
         return Ok(());
     }
     if short_name.is_empty() && !existed && ntfs_never_generates_short_name(leaf_name) {

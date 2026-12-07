@@ -177,7 +177,7 @@ impl ApplyPlan {
                 let plan_idx = planned_dentries.len();
                 let is_dir_entry = is_dir_for_target(inode, features);
 
-                if !dentry.short_name.is_empty() && !features.short_names {
+                if !options.no_short_names && !dentry.short_name.is_empty() && !features.short_names {
                     if options.strict_short_names {
                         return Err(WimError::UnsupportedFeature(
                             "target does not support 8.3 short names".into(),
@@ -192,7 +192,11 @@ impl ApplyPlan {
                     depth,
                     parent_plan_idx,
                     name_utf16: dentry.name.clone(),
-                    short_name: dentry.short_name.clone(),
+                    short_name: if options.no_short_names {
+                        Vec::new()
+                    } else {
+                        dentry.short_name.clone()
+                    },
                     rel_path_utf16: rel_u16.clone(),
                     rel_path_unix: rel_unix.clone(),
                 });
@@ -239,7 +243,7 @@ impl ApplyPlan {
             if aliases.is_empty() {
                 continue;
             }
-            let primary = if features.short_names {
+            let primary = if features.short_names && !options.no_short_names {
                 aliases
                     .iter()
                     .copied()

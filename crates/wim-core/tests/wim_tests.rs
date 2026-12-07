@@ -936,3 +936,98 @@ fn milestone7_http_range_source_info_verify_and_apply() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 }
+
+#[test]
+fn no_short_names_option_validation_and_planning() {
+    let conflicting = ApplyOptions {
+        no_short_names: true,
+        strict_short_names: true,
+        ..Default::default()
+    };
+    assert!(conflicting.validate().is_err());
+
+    let mut hdr_buf = [0u8; WIM_HEADER_SIZE];
+    hdr_buf[0..8].copy_from_slice(WIM_MAGIC);
+    hdr_buf[0x08..0x0C].copy_from_slice(&(WIM_HEADER_SIZE as u32).to_le_bytes());
+    hdr_buf[0x0C..0x10].copy_from_slice(&WIM_VERSION_DEFAULT.to_le_bytes());
+    hdr_buf[0x28..0x2C].copy_from_slice(&[1, 0, 1, 0]);
+    let empty_wim = WimArchive::open(Arc::new(hdr_buf.to_vec())).unwrap();
+
+    let mk_inode = |attrs: u32, nlink: u32| Inode {
+        attributes: attrs,
+        security_id: None,
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        ino: 0,
+        nlink,
+        reparse_tag: 0,
+        rp_reserved: 0,
+        rp_flags: 0,
+        streams: Vec::new(),
+        tagged_items: Vec::new(),
+    };
+    let meta = ImageMetadata {
+        security_table: SecurityTable {
+            descriptors: Vec::new(),
+        },
+        inodes: vec![mk_inode(0x10, 1), mk_inode(0x80, 2)],
+        dentries: vec![
+            Dentry {
+                name: Vec::new(),
+                short_name: Vec::new(),
+                inode_idx: 0,
+                children: vec![1, 2],
+            },
+            Dentry {
+                name: "FirstLongName.txt".encode_utf16().collect(),
+                short_name: Vec::new(),
+                inode_idx: 1,
+                children: Vec::new(),
+            },
+            Dentry {
+                name: "SecondLongName.txt".encode_utf16().collect(),
+                short_name: "SECOND~1.TXT".encode_utf16().collect(),
+                inode_idx: 1,
+                children: Vec::new(),
+            },
+        ],
+        root: Some(0),
+    };
+    let make_features = |short_names: bool| SupportedFeatures {
+        case_sensitive_filenames: false,
+        windows_filename_rules: true,
+        hard_links: true,
+        named_data_streams: true,
+        reparse_points: true,
+        symlink_reparse_points: true,
+        directory_reparse_points: true,
+        security_descriptors: true,
+        dos_attributes: true,
+        short_names,
+        sparse_files: true,
+        ntfs_compression: true,
+        object_ids: true,
+        windows_xattrs: true,
+        linux_xattrs: false,
+        unix_data: false,
+        efs: true,
+        timestamps: true,
+    };
+
+    for short_names in [false, true] {
+        let plan = ApplyPlan::build(
+            &empty_wim,
+            &meta,
+            make_features(short_names),
+            &ApplyOptions {
+                no_short_names: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.short_names_ignored, 0);
+        assert!(plan.planned_dentries.iter().all(|pd| pd.short_name.is_empty()));
+        assert_eq!(plan.inode_primary_alias[1], Some(0));
+    }
+}

@@ -113,6 +113,9 @@ enum Command {
         /// Fail if symbolic links or reparse points cannot be created
         #[arg(long)]
         strict_symlinks: bool,
+        /// Do not restore or clear DOS 8.3 short names on NTFS targets
+        #[arg(long, conflicts_with = "strict_short_names")]
+        no_short_names: bool,
         /// Fail if DOS 8.3 short names cannot be restored
         #[arg(long)]
         strict_short_names: bool,
@@ -156,6 +159,7 @@ async fn main() -> Result<()> {
             no_acls,
             strict_acls,
             strict_symlinks,
+            no_short_names,
             strict_short_names,
             strict_timestamps,
             unix_data,
@@ -176,6 +180,7 @@ async fn main() -> Result<()> {
                 no_acls,
                 strict_acls,
                 strict_symlinks,
+                no_short_names,
                 strict_short_names,
                 strict_timestamps,
                 unix_data,

@@ -36,8 +36,10 @@ pub struct ApplyOptions {
     pub no_acls: bool,
     /// Fail instead of warning when security descriptors / POSIX ownership cannot be applied.
     pub strict_acls: bool,
-    /// Fail instead of warning when symbolic links or reparse points cannot be applied.
+    /// Fail when symbolic links or reparse points cannot be applied.
     pub strict_symlinks: bool,
+    /// Do not restore or clear DOS 8.3 short names on NTFS targets.
+    pub no_short_names: bool,
     /// Fail instead of warning when 8.3 short names cannot be applied or are unsupported.
     pub strict_short_names: bool,
     /// Fail instead of warning when timestamps cannot be restored.
@@ -63,6 +65,7 @@ impl fmt::Debug for ApplyOptions {
             .field("no_acls", &self.no_acls)
             .field("strict_acls", &self.strict_acls)
             .field("strict_symlinks", &self.strict_symlinks)
+            .field("no_short_names", &self.no_short_names)
             .field("strict_short_names", &self.strict_short_names)
             .field("strict_timestamps", &self.strict_timestamps)
             .field("unix_data", &self.unix_data)
@@ -83,6 +86,7 @@ impl Default for ApplyOptions {
             no_acls: false,
             strict_acls: false,
             strict_symlinks: false,
+            no_short_names: false,
             strict_short_names: false,
             strict_timestamps: false,
             unix_data: false,
@@ -100,6 +104,11 @@ impl ApplyOptions {
         if self.no_acls && self.strict_acls {
             return Err(crate::error::WimError::Apply(
                 "--no-acls and --strict-acls cannot be used together".into(),
+            ));
+        }
+        if self.no_short_names && self.strict_short_names {
+            return Err(crate::error::WimError::Apply(
+                "--no-short-names and --strict-short-names cannot be used together".into(),
             ));
         }
         Ok(())
