@@ -509,15 +509,42 @@ pub fn stream_solid_resource_filtered<F>(
     threads: usize,
     max_in_flight: Option<usize>,
     needed_chunks: Option<&[bool]>,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<ResourceReadMetrics>
 where
     F: FnMut(u64, u64, &[u8]) -> Result<()>,
+{
+    stream_solid_resource_with_setup(
+        source,
+        spec,
+        threads,
+        max_in_flight,
+        needed_chunks,
+        || Ok(()),
+        on_chunk,
+    )
+}
+
+/// Streams needed chunks of a solid resource while overlapping `before_consume` with
+/// background prefetching and decompression before the first `on_chunk` callback runs.
+pub(crate) fn stream_solid_resource_with_setup<FSetup, FChunk>(
+    source: &dyn ReadAt,
+    spec: &ResourceSpec,
+    threads: usize,
+    max_in_flight: Option<usize>,
+    needed_chunks: Option<&[bool]>,
+    before_consume: FSetup,
+    mut on_chunk: FChunk,
+) -> Result<ResourceReadMetrics>
+where
+    FSetup: FnOnce() -> Result<()>,
+    FChunk: FnMut(u64, u64, &[u8]) -> Result<()>,
 {
     if !spec.is_solid {
         return Err(WimError::InvalidResource("expected solid resource"));
     }
     if spec.uncompressed_size == 0 {
+        before_consume()?;
         return Ok(ResourceReadMetrics::default());
     }
 
@@ -586,6 +613,7 @@ where
         None => (0..num_chunks_usize).collect(),
     };
     if needed_indices.is_empty() {
+        before_consume()?;
         return Ok(ResourceReadMetrics {
             read_time: table_read_time,
             compressed_bytes_read: chunk_table_full_size,
@@ -614,6 +642,12 @@ where
         } else {
             None
         };
+        if let Err(e) = before_consume() {
+            if let Some(cancel) = prefetcher.as_ref().and_then(|p| p.cancel_handle()) {
+                cancel();
+            }
+            return Err(e);
+        }
 
         for &idx in &needed_indices {
             let span = spans[idx];
@@ -847,6 +881,17 @@ where
         drop(work_rx);
         drop(done_tx);
 
+        if let Err(e) = before_consume() {
+            abort.store(true, Ordering::Relaxed);
+            if let Some(cancel) = &cancel_prefetch {
+                cancel();
+            }
+            drop(free_buf_tx);
+            drop(done_rx);
+            let _ = reader_handle.join();
+            return (ResourceReadMetrics::default(), Err(e));
+        }
+
         let mut metrics = ResourceReadMetrics::default();
         let mut pending: BTreeMap<usize, DoneItem> = BTreeMap::new();
         let mut next_order = 0usize;
@@ -972,4 +1017,82 @@ pub(crate) fn chunk_uncompressed_size(chunk_idx: u64, num_chunks: u64, res_usize
         }
     }
     chunk_size as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn solid_setup_runs_before_chunks_and_aborts_cleanly_on_err() {
+        let mut solid_buf = Vec::new();
+        solid_buf.extend_from_slice(&[0u8; 16]);
+        solid_buf.extend_from_slice(&4u32.to_le_bytes());
+        solid_buf.extend_from_slice(&4u32.to_le_bytes());
+        solid_buf.extend_from_slice(&4u32.to_le_bytes());
+        solid_buf.extend_from_slice(b"AAAA");
+        solid_buf.extend_from_slice(b"BBBB");
+        solid_buf.extend_from_slice(b"CCCC");
+        let spec = ResourceSpec {
+            offset_in_wim: 0,
+            size_in_wim: solid_buf.len() as u64,
+            uncompressed_size: 12,
+            compression_type: CompressionType::Lzms,
+            chunk_size: 4,
+            is_solid: true,
+            is_pipable: false,
+        };
+
+        let events = Mutex::new(Vec::<String>::new());
+        let mut chunks = Vec::new();
+        stream_solid_resource_with_setup(
+            &solid_buf,
+            &spec,
+            2,
+            Some(2),
+            None,
+            || {
+                events.lock().unwrap().push("setup".into());
+                Ok(())
+            },
+            |idx, uoff, data| {
+                events.lock().unwrap().push(format!("chunk:{idx}"));
+                chunks.push((idx, uoff, data.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["setup", "chunk:0", "chunk:1", "chunk:2"]
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (0, 0, b"AAAA".to_vec()),
+                (1, 4, b"BBBB".to_vec()),
+                (2, 8, b"CCCC".to_vec()),
+            ]
+        );
+
+        for threads in [1usize, 2] {
+            let mut saw_chunk = false;
+            let err = stream_solid_resource_with_setup(
+                &solid_buf,
+                &spec,
+                threads,
+                Some(2),
+                None,
+                || Err(WimError::Apply("setup aborted".into())),
+                |_idx, _uoff, _data| {
+                    saw_chunk = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(!saw_chunk);
+            assert!(err.to_string().contains("setup aborted"));
+        }
+    }
 }

@@ -42,6 +42,7 @@ pub struct PlannedDentry {
     pub dentry_idx: usize,
     pub inode_idx: usize,
     pub depth: usize,
+    pub parent_plan_idx: Option<usize>,
     pub name_utf16: Vec<u16>,
     pub short_name: Vec<u16>,
     pub rel_path_utf16: Vec<u16>,
@@ -156,11 +157,12 @@ impl ApplyPlan {
 
         if let Some(root_idx) = metadata.root {
             root_inode_idx = Some(metadata.dentries[root_idx].inode_idx);
-            let mut stack: Vec<(usize, usize, Vec<u16>, String)> = Vec::new();
+            let mut stack: Vec<(usize, usize, Option<usize>, Vec<u16>, String)> = Vec::new();
             let root = &metadata.dentries[root_idx];
             collect_valid_children(
                 root,
                 1,
+                None,
                 &[],
                 "",
                 metadata,
@@ -169,7 +171,7 @@ impl ApplyPlan {
                 &mut stack,
             );
 
-            while let Some((d_idx, depth, rel_u16, rel_unix)) = stack.pop() {
+            while let Some((d_idx, depth, parent_plan_idx, rel_u16, rel_unix)) = stack.pop() {
                 let dentry = &metadata.dentries[d_idx];
                 let inode = &metadata.inodes[dentry.inode_idx];
                 let plan_idx = planned_dentries.len();
@@ -188,6 +190,7 @@ impl ApplyPlan {
                     dentry_idx: d_idx,
                     inode_idx: dentry.inode_idx,
                     depth,
+                    parent_plan_idx,
                     name_utf16: dentry.name.clone(),
                     short_name: dentry.short_name.clone(),
                     rel_path_utf16: rel_u16.clone(),
@@ -199,6 +202,7 @@ impl ApplyPlan {
                     collect_valid_children(
                         dentry,
                         depth + 1,
+                        Some(plan_idx),
                         &rel_u16,
                         &rel_unix,
                         metadata,
@@ -505,14 +509,15 @@ fn is_dir_for_target(inode: &crate::metadata::Inode, features: SupportedFeatures
 fn collect_valid_children(
     parent: &crate::metadata::Dentry,
     depth: usize,
+    parent_plan_idx: Option<usize>,
     parent_u16: &[u16],
     parent_unix: &str,
     metadata: &ImageMetadata,
     features: SupportedFeatures,
     warnings: &mut ApplyWarnings,
-    stack: &mut Vec<(usize, usize, Vec<u16>, String)>,
+    stack: &mut Vec<(usize, usize, Option<usize>, Vec<u16>, String)>,
 ) {
-    let mut accepted: Vec<(usize, usize, Vec<u16>, String)> =
+    let mut accepted: Vec<(usize, usize, Option<usize>, Vec<u16>, String)> =
         Vec::with_capacity(parent.children.len());
     let mut last_accepted_name: Option<&[u16]> = None;
 
@@ -557,7 +562,7 @@ fn collect_valid_children(
         }
         rel_unix.push_str(&comp);
 
-        accepted.push((child_idx, depth, rel_u16, rel_unix));
+        accepted.push((child_idx, depth, parent_plan_idx, rel_u16, rel_unix));
     }
 
     // Push in reverse order so the LIFO stack yields forward collation order.
@@ -591,4 +596,133 @@ fn push_blob_target(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob_table::BlobTable;
+    use crate::metadata::{Dentry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, Inode};
+    use crate::security::SecurityTable;
+
+    fn mk_inode(attrs: u32) -> Inode {
+        Inode {
+            attributes: attrs,
+            security_id: None,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            ino: 0,
+            nlink: 1,
+            reparse_tag: 0,
+            rp_reserved: 0,
+            rp_flags: 0,
+            streams: Vec::new(),
+            tagged_items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plan_sets_parent_plan_idx_across_nested_tree() {
+        let meta = ImageMetadata {
+            security_table: SecurityTable::default(),
+            inodes: vec![
+                mk_inode(FILE_ATTRIBUTE_DIRECTORY),
+                mk_inode(FILE_ATTRIBUTE_DIRECTORY),
+                mk_inode(FILE_ATTRIBUTE_DIRECTORY),
+                mk_inode(FILE_ATTRIBUTE_NORMAL),
+                mk_inode(FILE_ATTRIBUTE_NORMAL),
+            ],
+            dentries: vec![
+                Dentry {
+                    name: Vec::new(),
+                    short_name: Vec::new(),
+                    inode_idx: 0,
+                    children: vec![1, 4],
+                },
+                Dentry {
+                    name: "Windows".encode_utf16().collect(),
+                    short_name: Vec::new(),
+                    inode_idx: 1,
+                    children: vec![2],
+                },
+                Dentry {
+                    name: "System32".encode_utf16().collect(),
+                    short_name: Vec::new(),
+                    inode_idx: 2,
+                    children: vec![3],
+                },
+                Dentry {
+                    name: "ntdll.dll".encode_utf16().collect(),
+                    short_name: Vec::new(),
+                    inode_idx: 3,
+                    children: Vec::new(),
+                },
+                Dentry {
+                    name: "bootmgr".encode_utf16().collect(),
+                    short_name: Vec::new(),
+                    inode_idx: 4,
+                    children: Vec::new(),
+                },
+            ],
+            root: Some(0),
+        };
+        let features = SupportedFeatures {
+            case_sensitive_filenames: false,
+            windows_filename_rules: true,
+            hard_links: true,
+            named_data_streams: true,
+            reparse_points: true,
+            symlink_reparse_points: true,
+            directory_reparse_points: true,
+            security_descriptors: true,
+            dos_attributes: true,
+            short_names: true,
+            sparse_files: true,
+            ntfs_compression: true,
+            object_ids: true,
+            windows_xattrs: true,
+            linux_xattrs: false,
+            unix_data: false,
+            efs: true,
+            timestamps: true,
+        };
+        let empty_blobs = BlobTable {
+            solid_resources: Vec::new(),
+            non_solid_blobs: Vec::new(),
+            metadata_blob_indices: Vec::new(),
+            hash_index: HashMap::new(),
+            total_blob_entries_on_disk: 0,
+            duplicate_blobs_skipped: 0,
+        };
+        let plan = ApplyPlan::build_from_parts(
+            0,
+            &empty_blobs,
+            &meta,
+            features,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.planned_dentries.len(), 4);
+
+        let find = |name: &str| {
+            plan.planned_dentries
+                .iter()
+                .position(|pd| pd.rel_path_unix == name)
+                .unwrap()
+        };
+        let i_win = find("Windows");
+        let i_sys32 = find("Windows/System32");
+        let i_ntdll = find("Windows/System32/ntdll.dll");
+        let i_bootmgr = find("bootmgr");
+
+        assert_eq!(plan.planned_dentries[i_win].depth, 1);
+        assert_eq!(plan.planned_dentries[i_win].parent_plan_idx, None);
+        assert_eq!(plan.planned_dentries[i_bootmgr].depth, 1);
+        assert_eq!(plan.planned_dentries[i_bootmgr].parent_plan_idx, None);
+        assert_eq!(plan.planned_dentries[i_sys32].depth, 2);
+        assert_eq!(plan.planned_dentries[i_sys32].parent_plan_idx, Some(i_win));
+        assert_eq!(plan.planned_dentries[i_ntdll].depth, 3);
+        assert_eq!(plan.planned_dentries[i_ntdll].parent_plan_idx, Some(i_sys32));
+    }
 }

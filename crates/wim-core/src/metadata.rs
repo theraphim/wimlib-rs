@@ -760,6 +760,65 @@ pub fn is_valid_dentry_component_windows(name: &[u16]) -> bool {
     })
 }
 
+/// Returns `true` if `name` strictly fits DOS 8.3 syntax, meaning NTFS will never
+/// auto-generate a separate 8.3 short name (`$FILE_NAME` DOS entry) on file/dir creation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn ntfs_never_generates_short_name(name: &[u16]) -> bool {
+    #[inline]
+    fn is_valid_dos_83_char(c: u16) -> bool {
+        if c > 0x7F {
+            return false;
+        }
+        matches!(
+            c as u8,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'-'
+                | b'@'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'}'
+                | b'~'
+        )
+    }
+
+    if name.is_empty() || name.len() > 12 {
+        return false;
+    }
+
+    let mut dot_pos: Option<usize> = None;
+    for (idx, &ch) in name.iter().enumerate() {
+        if ch == b'.' as u16 {
+            if dot_pos.is_some() {
+                return false;
+            }
+            dot_pos = Some(idx);
+        } else if !is_valid_dos_83_char(ch) {
+            return false;
+        }
+    }
+
+    match dot_pos {
+        None => name.len() <= 8,
+        Some(pos) => {
+            let base_len = pos;
+            let ext_len = name.len() - pos - 1;
+            (1..=8).contains(&base_len) && (1..=3).contains(&ext_len)
+        }
+    }
+}
+
 /// Returns `true` if two UTF-16LE filenames are equal under NTFS `$UpCase` case-folding.
 pub fn eq_utf16_ci(a: &[u16], b: &[u16]) -> bool {
     if a.len() != b.len() {
@@ -878,4 +937,53 @@ fn upcase_table() -> &'static [u16; 65_536] {
         }
         table.try_into().unwrap()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ntfs_never_generates_short_name;
+
+    fn u16s(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn ntfs_83_predicate_valid_names() {
+        for name in [
+            "A",
+            "a",
+            "FOO",
+            "System32",
+            "notepad.exe",
+            "12345678.123",
+            "a!#$%&'-.@^_",
+            "a`{}~.txt",
+            "x.y",
+        ] {
+            assert!(ntfs_never_generates_short_name(&u16s(name)), "expected valid 8.3: {name}");
+        }
+    }
+
+    #[test]
+    fn ntfs_83_predicate_invalid_names() {
+        for name in [
+            "",
+            "Program Files",
+            "123456789.txt",
+            "123456789",
+            "file.html",
+            ".hidden",
+            "foo.",
+            "a.b.c",
+            "a+b.txt",
+            "a,b.txt",
+            "a;b.txt",
+            "a=b.txt",
+            "a[b].txt",
+            "café.txt",
+            "foo\u{001F}.txt",
+        ] {
+            assert!(!ntfs_never_generates_short_name(&u16s(name)), "expected non-8.3: {name}");
+        }
+    }
 }
