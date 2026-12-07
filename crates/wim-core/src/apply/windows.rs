@@ -95,10 +95,13 @@ use super::sparse::write_sparse_chunks;
 use super::{ApplyOptions, ApplyStats};
 
 const MAX_DIRECT_HANDLES: usize = 64;
-const PARENT_CACHE_CAP: usize = 64;
+const HOT_PARENT_MIN_CHILDREN: usize = 16;
+const HOT_PARENT_MAX_HANDLES: usize = 1024;
+const DIR_OPEN_PARENT_MIN_ITEMS: usize = 4;
 const SMALL_ALLOC_SKIP_BYTES: u64 = 64 * 1024;
+const SPAN_PARALLEL_WRITE_MIN_BYTES: usize = 256 * 1024;
 const DIR_WORK_BATCH: usize = 128;
-const NONDIR_WORK_BATCH: usize = 32;
+const NONDIR_WORK_BATCH: usize = 64;
 const SPECIAL_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_DIRECTORY
     | FILE_ATTRIBUTE_ENCRYPTED
@@ -502,23 +505,6 @@ impl TargetRoot {
         }
     }
 
-    fn open_dir_traverse(
-        &self,
-        parent_h: HANDLE,
-        name_utf16: &[u16],
-    ) -> std::result::Result<OwnedHandle, NTSTATUS> {
-        let (h, _) = self.open_under_handle(
-            parent_h,
-            name_utf16,
-            FILE_TRAVERSE,
-            0,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE,
-            None,
-        )?;
-        Ok(h)
-    }
-
     fn open_relative(
         &self,
         rel_utf16: &[u16],
@@ -603,136 +589,110 @@ impl TargetRoot {
     }
 }
 
-/// Bounded per-worker cache of parent directory `FILE_TRAVERSE` handles.
+/// Pre-opened `FILE_TRAVERSE` handles for the highest-fanout parent directories.
 ///
-/// Must always be dropped before Phase 3b applies restrictive DACLs/attributes to directories.
-struct ParentDirCache<'a> {
-    root: &'a TargetRoot,
-    plan: &'a ApplyPlan,
-    enabled: bool,
-    entries: Vec<(usize, OwnedHandle, u64)>,
-    clock: u64,
+/// Lock-free lookup via [`OnceLock<HotParentDirs>`]. Must be dropped via `OnceLock::take`
+/// before Phase 3b applies restrictive DACLs or `READONLY` attributes to directories.
+struct HotParentDirs {
+    _handles: Vec<OwnedHandle>,
+    by_plan_idx: Vec<HANDLE>,
 }
 
-impl<'a> ParentDirCache<'a> {
-    fn new(root: &'a TargetRoot, plan: &'a ApplyPlan) -> Self {
-        Self {
-            root,
-            plan,
-            enabled: root.immutable_root.is_some(),
-            entries: Vec::with_capacity(PARENT_CACHE_CAP),
-            clock: 0,
-        }
-    }
+// SAFETY: `_handles` keeps every non-null raw `HANDLE` in `by_plan_idx` alive for `&self`'s
+// lifetime, and NT kernel directory handles synchronize across threads.
+unsafe impl Send for HotParentDirs {}
+unsafe impl Sync for HotParentDirs {}
 
-    fn lookup(&mut self, dir_plan_idx: usize) -> Option<HANDLE> {
-        for (idx, h, stamp) in &mut self.entries {
-            if *idx == dir_plan_idx {
-                self.clock = self.clock.wrapping_add(1);
-                *stamp = self.clock;
-                return Some(h.as_raw());
+impl HotParentDirs {
+    fn open(root: &TargetRoot, plan: &ApplyPlan, has_efs: bool) -> Result<Self> {
+        if has_efs || root.immutable_root.is_none() {
+            return Ok(Self {
+                _handles: Vec::new(),
+                by_plan_idx: Vec::new(),
+            });
+        }
+        let mut counts = vec![0usize; plan.planned_dentries.len()];
+        for &inode_idx in &plan.nondir_inodes {
+            for &pi in &plan.inode_aliases[inode_idx] {
+                if let Some(ppi) = plan.planned_dentries[pi].parent_plan_idx {
+                    counts[ppi] += 1;
+                }
             }
         }
-        None
-    }
-
-    fn insert(&mut self, dir_plan_idx: usize, handle: OwnedHandle) -> HANDLE {
-        let raw = handle.as_raw();
-        self.clock = self.clock.wrapping_add(1);
-        if self.entries.len() < PARENT_CACHE_CAP {
-            self.entries.push((dir_plan_idx, handle, self.clock));
-        } else if let Some((slot, _)) = self
-            .entries
+        let mut candidates: Vec<(usize, usize)> = counts
             .iter()
             .enumerate()
-            .min_by_key(|(_, (_, _, s))| *s)
-        {
-            self.entries[slot] = (dir_plan_idx, handle, self.clock);
-        }
-        raw
-    }
+            .filter_map(|(ppi, &c)| (c >= HOT_PARENT_MIN_CHILDREN).then_some((ppi, c)))
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.truncate(HOT_PARENT_MAX_HANDLES);
 
-    fn get_parent(&mut self, parent_plan_idx: Option<usize>) -> Result<Option<HANDLE>> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        let Some(ppi) = parent_plan_idx else {
-            return Ok(None);
-        };
-        if let Some(h) = self.lookup(ppi) {
-            return Ok(Some(h));
+        if candidates.is_empty() {
+            return Ok(Self {
+                _handles: Vec::new(),
+                by_plan_idx: Vec::new(),
+            });
         }
 
-        let pd = &self.plan.planned_dentries[ppi];
-        let opened = if let Some(gp_idx) = pd.parent_plan_idx {
-            if let Some(gp_h) = self.lookup(gp_idx) {
-                self.root.open_dir_traverse(gp_h, &pd.name_utf16)
-            } else {
-                self.root
-                    .open_relative(
-                        &pd.rel_path_utf16,
-                        FILE_TRAVERSE,
-                        0,
-                        FILE_OPEN,
-                        FILE_DIRECTORY_FILE,
-                    )
-                    .map(|(h, _)| h)
-            }
-        } else {
-            self.root
-                .open_relative(
-                    &pd.rel_path_utf16,
-                    FILE_TRAVERSE,
-                    0,
-                    FILE_OPEN,
-                    FILE_DIRECTORY_FILE,
-                )
-                .map(|(h, _)| h)
-        };
-        let handle = opened.map_err(|s| {
-            nt_err(
-                "open parent directory",
-                &utf16_to_display(&pd.rel_path_utf16),
-                s,
-            )
-        })?;
-        Ok(Some(self.insert(ppi, handle)))
+        let mut handles = Vec::with_capacity(candidates.len());
+        let mut by_plan_idx = vec![core::ptr::null_mut(); plan.planned_dentries.len()];
+        for (ppi, _) in candidates {
+            let h = open_dir_by_plan_idx(root, plan, ppi)?;
+            by_plan_idx[ppi] = h.as_raw();
+            handles.push(h);
+        }
+        Ok(Self {
+            _handles: handles,
+            by_plan_idx,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn open_dentry(
-        &mut self,
-        pd: &PlannedDentry,
-        access: u32,
-        file_attrs: u32,
-        disp: u32,
-        opts: u32,
-        alloc_size: Option<i64>,
-    ) -> std::result::Result<(OwnedHandle, usize, Option<HANDLE>), NTSTATUS> {
-        let parent_h = self
-            .get_parent(pd.parent_plan_idx)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let res = match parent_h {
-            Some(ph) => self.root.open_under_handle(
-                ph,
-                &pd.name_utf16,
-                access,
-                file_attrs,
-                disp,
-                opts,
-                alloc_size,
-            ),
-            None => self.root.open_relative_with_alloc(
-                &pd.rel_path_utf16,
-                access,
-                file_attrs,
-                disp,
-                opts,
-                alloc_size,
-            ),
-        };
-        res.map(|(h, info)| (h, info, parent_h))
+    #[inline]
+    fn get(&self, parent_plan_idx: Option<usize>) -> Option<HANDLE> {
+        let ppi = parent_plan_idx?;
+        let h = *self.by_plan_idx.get(ppi)?;
+        if h.is_null() { None } else { Some(h) }
     }
+
+}
+
+fn lookup_hot_parent(hot_parents: &OnceLock<HotParentDirs>, parent_plan_idx: Option<usize>) -> Option<HANDLE> {
+    let ppi = parent_plan_idx?;
+    hot_parents.get().and_then(|hp| hp.get(Some(ppi)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_dentry_via_hot(
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    pd: &PlannedDentry,
+    access: u32,
+    file_attrs: u32,
+    disp: u32,
+    opts: u32,
+    alloc_size: Option<i64>,
+) -> std::result::Result<(OwnedHandle, usize, Option<HANDLE>), NTSTATUS> {
+    let parent_h = lookup_hot_parent(hot_parents, pd.parent_plan_idx);
+    let res = match parent_h {
+        Some(ph) => root.open_under_handle(
+            ph,
+            &pd.name_utf16,
+            access,
+            file_attrs,
+            disp,
+            opts,
+            alloc_size,
+        ),
+        None => root.open_relative_with_alloc(
+            &pd.rel_path_utf16,
+            access,
+            file_attrs,
+            disp,
+            opts,
+            alloc_size,
+        ),
+    };
+    res.map(|(h, info)| (h, info, parent_h))
 }
 
 fn wide_contains_ascii_ci(haystack: &[u16], needle_upper: &[u8]) -> bool {
@@ -1077,7 +1037,8 @@ fn classify_nondir_inodes(
             let is_empty_blob = job.size == 0;
             let is_spanning = !is_empty_blob
                 && (job.offset_in_res / cs) != ((job.offset_in_res + job.size - 1) / cs);
-            let has_overflow = is_spanning && count_target_handles(&job.targets) > MAX_DIRECT_HANDLES;
+            let has_overflow =
+                is_spanning && count_target_handles(&job.targets) > MAX_DIRECT_HANDLES;
             for t in &job.targets {
                 stream_count[t.inode_idx] = stream_count[t.inode_idx].saturating_add(1);
                 if t.kind != TargetStreamKind::UnnamedData {
@@ -1227,6 +1188,7 @@ fn prepare_dir_level_units<'a>(
 #[allow(clippy::too_many_arguments)]
 fn run_phase1_tree(
     root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -1252,7 +1214,10 @@ fn run_phase1_tree(
         let dirs_in_level: u64 = units.iter().map(|u| u.items.len() as u64).sum();
 
         let run_unit = |unit: &DirWorkUnit<'_>| -> Result<()> {
-            let owned_parent = if unit.shared_idx.is_none() && !has_efs {
+            let owned_parent = if unit.shared_idx.is_none()
+                && !has_efs
+                && unit.items.len() >= DIR_OPEN_PARENT_MIN_ITEMS
+            {
                 if let Some(pi) = unit.parent_plan_idx {
                     Some(open_dir_by_plan_idx(root, plan, pi)?)
                 } else {
@@ -1326,15 +1291,18 @@ fn run_phase1_tree(
         dirs_created += dirs_in_level;
     }
 
-    // Phase 1b: Create empty single-pass files (complete) and deferred nondirectory files/links.
-    let pre_count = precreated_nondirs.len();
-    if eff_threads <= 1 || pre_count < 64 {
-        let mut dir_cache = ParentDirCache::new(root, plan);
+    let opened_hot = HotParentDirs::open(root, plan, has_efs)?;
+    let _ = hot_parents.set(opened_hot);
+
+    // Phase 1b: Precreate empty single-pass files and deferred nondirectory entries; regular
+    // non-empty unnamed data files are created single-pass during Phase 2.
+    let nd_count = precreated_nondirs.len();
+    if eff_threads <= 1 || nd_count < 64 {
         for &inode_idx in precreated_nondirs {
             reporter.check_cancelled()?;
             create_nondir_inode(
                 root,
-                &mut dir_cache,
+                hot_parents,
                 plan,
                 metadata,
                 prepared_sds,
@@ -1352,22 +1320,21 @@ fn run_phase1_tree(
     } else {
         let next_nd = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
-        let workers = eff_threads.min(pre_count.div_ceil(NONDIR_WORK_BATCH).max(1));
+        let workers = eff_threads.min(nd_count.div_ceil(NONDIR_WORK_BATCH).max(1));
         std::thread::scope(|s| -> Result<()> {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(s.spawn(|| -> Result<()> {
-                    let mut dir_cache = ParentDirCache::new(root, plan);
                     while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                         let start = next_nd.fetch_add(NONDIR_WORK_BATCH, Ordering::Relaxed);
-                        if start >= pre_count {
+                        if start >= nd_count {
                             break;
                         }
-                        let end = (start + NONDIR_WORK_BATCH).min(pre_count);
+                        let end = (start + NONDIR_WORK_BATCH).min(nd_count);
                         for &inode_idx in &precreated_nondirs[start..end] {
                             if let Err(e) = create_nondir_inode(
                                 root,
-                                &mut dir_cache,
+                                hot_parents,
                                 plan,
                                 metadata,
                                 prepared_sds,
@@ -1403,26 +1370,23 @@ fn run_phase1_tree(
 
     // Phase 1c: Create empty named data streams (DesiredAccess = 0 workaround for restrictive
     // parent DACLs) and zero-payload reparse points.
-    {
-        let mut dir_cache = ParentDirCache::new(root, plan);
-        for (primary_pi, stream_name) in &plan.empty_ads {
-            reporter.check_cancelled()?;
-            let pd = &plan.planned_dentries[*primary_pi];
-            let aliases: &[usize] = if features.hard_links {
-                core::slice::from_ref(primary_pi)
-            } else {
-                &plan.inode_aliases[pd.inode_idx]
-            };
-            for &alias_pi in aliases {
-                let apd = &plan.planned_dentries[alias_pi];
-                let parent_h = dir_cache.get_parent(apd.parent_plan_idx)?;
-                let ads_leaf = make_ads_rel_path(&apd.name_utf16, stream_name);
-                let ads_rel = make_ads_rel_path(&apd.rel_path_utf16, stream_name);
-                let _ = supersede_file_or_stream_at(root, parent_h, &ads_leaf, &ads_rel, 0, None)?;
-                counters
-                    .named_streams_extracted
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+    for (primary_pi, stream_name) in &plan.empty_ads {
+        reporter.check_cancelled()?;
+        let pd = &plan.planned_dentries[*primary_pi];
+        let aliases: &[usize] = if features.hard_links {
+            core::slice::from_ref(primary_pi)
+        } else {
+            &plan.inode_aliases[pd.inode_idx]
+        };
+        for &alias_pi in aliases {
+            let apd = &plan.planned_dentries[alias_pi];
+            let parent_h = lookup_hot_parent(hot_parents, apd.parent_plan_idx);
+            let ads_leaf = make_ads_rel_path(&apd.name_utf16, stream_name);
+            let ads_rel = make_ads_rel_path(&apd.rel_path_utf16, stream_name);
+            let _ = supersede_file_or_stream_at(root, parent_h, &ads_leaf, &ads_rel, 0, None)?;
+            counters
+                .named_streams_extracted
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1448,6 +1412,7 @@ fn run_phase1_tree(
 #[allow(clippy::too_many_arguments)]
 fn run_phase3_metadata(
     root: &TargetRoot,
+    hot_parents: &mut OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -1460,74 +1425,78 @@ fn run_phase3_metadata(
     counters: &BlobCounters,
     reporter: &ProgressReporter,
 ) -> Result<()> {
-    // Phase 3a: Apply metadata to deferred nondirectory inodes before directory ACLs/READONLY.
-    let meta_nd_count = deferred_meta_nondirs.len();
-    let meta_workers = eff_threads.min(meta_nd_count.div_ceil(NONDIR_WORK_BATCH).max(1));
-    if meta_workers <= 1 || meta_nd_count < 64 {
-        let mut dir_cache = ParentDirCache::new(root, plan);
-        for &inode_idx in deferred_meta_nondirs {
-            reporter.check_cancelled()?;
-            apply_nondir_metadata(
-                root,
-                &mut dir_cache,
-                plan,
-                metadata,
-                prepared_sds,
-                inode_idx,
-                features,
-                options,
-                counters,
-            )?;
-            reporter.add_metadata(1);
-            reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
+    // Phase 3a: Apply deferred nondirectory metadata before directory ACLs/READONLY.
+    {
+        let hot_ref: &OnceLock<HotParentDirs> = &*hot_parents;
+        let meta_nd_count = deferred_meta_nondirs.len();
+        let meta_workers = eff_threads.min(meta_nd_count.div_ceil(NONDIR_WORK_BATCH).max(1));
+        if meta_workers <= 1 || meta_nd_count < 64 {
+            for &inode_idx in deferred_meta_nondirs {
+                reporter.check_cancelled()?;
+                apply_nondir_metadata(
+                    root,
+                    hot_ref,
+                    plan,
+                    metadata,
+                    prepared_sds,
+                    inode_idx,
+                    features,
+                    options,
+                    counters,
+                )?;
+                reporter.add_metadata(1);
+                reporter.maybe_emit(ApplyPhase::ApplyingMetadata)?;
+            }
+        } else {
+            let next_nd = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            std::thread::scope(|s| -> Result<()> {
+                let mut handles = Vec::with_capacity(meta_workers);
+                for _ in 0..meta_workers {
+                    handles.push(s.spawn(|| -> Result<()> {
+                        while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
+                            let start = next_nd.fetch_add(NONDIR_WORK_BATCH, Ordering::Relaxed);
+                            if start >= meta_nd_count {
+                                break;
+                            }
+                            let end = (start + NONDIR_WORK_BATCH).min(meta_nd_count);
+                            for &inode_idx in &deferred_meta_nondirs[start..end] {
+                                if let Err(e) = apply_nondir_metadata(
+                                    root,
+                                    hot_ref,
+                                    plan,
+                                    metadata,
+                                    prepared_sds,
+                                    inode_idx,
+                                    features,
+                                    options,
+                                    counters,
+                                ) {
+                                    abort.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                                reporter.add_metadata(1);
+                                if let Err(e) = reporter.maybe_emit(ApplyPhase::ApplyingMetadata) {
+                                    abort.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        reporter.check_cancelled()?;
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join()
+                        .map_err(|_| WimError::Apply("phase 3 metadata worker panicked".into()))??;
+                }
+                Ok(())
+            })?;
         }
-    } else {
-        let next_nd = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        std::thread::scope(|s| -> Result<()> {
-            let mut handles = Vec::with_capacity(meta_workers);
-            for _ in 0..meta_workers {
-                handles.push(s.spawn(|| -> Result<()> {
-                    let mut dir_cache = ParentDirCache::new(root, plan);
-                    while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
-                        let start = next_nd.fetch_add(NONDIR_WORK_BATCH, Ordering::Relaxed);
-                        if start >= meta_nd_count {
-                            break;
-                        }
-                        let end = (start + NONDIR_WORK_BATCH).min(meta_nd_count);
-                        for &inode_idx in &deferred_meta_nondirs[start..end] {
-                            if let Err(e) = apply_nondir_metadata(
-                                root,
-                                &mut dir_cache,
-                                plan,
-                                metadata,
-                                prepared_sds,
-                                inode_idx,
-                                features,
-                                options,
-                                counters,
-                            ) {
-                                abort.store(true, Ordering::Relaxed);
-                                return Err(e);
-                            }
-                            reporter.add_metadata(1);
-                            if let Err(e) = reporter.maybe_emit(ApplyPhase::ApplyingMetadata) {
-                                abort.store(true, Ordering::Relaxed);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    reporter.check_cancelled()?;
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join()
-                    .map_err(|_| WimError::Apply("phase 3 metadata worker panicked".into()))??;
-            }
-            Ok(())
-        })?;
     }
+
+    // Close all cached parent FILE_TRAVERSE handles before Phase 3b applies directory ACLs/READONLY.
+    let _ = hot_parents.take();
 
     // Phase 3b: Apply directory metadata bottom-up, parallelized across siblings at each depth.
     for level_groups in depth_groups.iter().rev() {
@@ -1538,7 +1507,10 @@ fn run_phase3_metadata(
         }
 
         let run_unit = |unit: &DirWorkUnit<'_>| -> Result<()> {
-            let owned_parent = if unit.shared_idx.is_none() && !has_efs {
+            let owned_parent = if unit.shared_idx.is_none()
+                && !has_efs
+                && unit.items.len() >= DIR_OPEN_PARENT_MIN_ITEMS
+            {
                 if let Some(pi) = unit.parent_plan_idx {
                     Some(open_dir_by_plan_idx(root, plan, pi)?)
                 } else {
@@ -1710,6 +1682,7 @@ pub(crate) fn apply_windows(
     };
 
     let counters = BlobCounters::default();
+    let mut hot_parents: OnceLock<HotParentDirs> = OnceLock::new();
     let mut stats = ApplyStats {
         image_index,
         metadata_time,
@@ -1728,6 +1701,7 @@ pub(crate) fn apply_windows(
         extract_single_solid_resource(
             archive,
             &root,
+            &hot_parents,
             &plan,
             &plan.solid_resources[0],
             metadata,
@@ -1743,6 +1717,7 @@ pub(crate) fn apply_windows(
                 let t_tree = Instant::now();
                 dirs_created = run_phase1_tree(
                     &root,
+                    &hot_parents,
                     &plan,
                     metadata,
                     &prepared_sds,
@@ -1770,6 +1745,7 @@ pub(crate) fn apply_windows(
             extract_single_solid_resource(
                 archive,
                 &root,
+                &hot_parents,
                 &plan,
                 splan,
                 metadata,
@@ -1789,6 +1765,7 @@ pub(crate) fn apply_windows(
         let t_tree = Instant::now();
         stats.dirs_created = run_phase1_tree(
             &root,
+            &hot_parents,
             &plan,
             metadata,
             &prepared_sds,
@@ -1810,6 +1787,7 @@ pub(crate) fn apply_windows(
         extract_non_solid_phase(
             archive,
             &root,
+            &hot_parents,
             &plan,
             metadata,
             &prepared_sds,
@@ -1823,6 +1801,7 @@ pub(crate) fn apply_windows(
         extract_solid_phase(
             archive,
             &root,
+            &hot_parents,
             &plan,
             metadata,
             &prepared_sds,
@@ -1840,6 +1819,7 @@ pub(crate) fn apply_windows(
     let t_meta = Instant::now();
     run_phase3_metadata(
         &root,
+        &mut hot_parents,
         &plan,
         metadata,
         &prepared_sds,
@@ -2465,9 +2445,256 @@ fn create_hard_link_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn create_single_pass_file(
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    pd: &PlannedDentry,
+    inode: &Inode,
+    blob_size: u64,
+    is_sparse: bool,
+    is_sequential: bool,
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+) -> Result<(OwnedHandle, bool)> {
+    let want_acls = !options.no_acls && features.security_descriptors;
+    let mut access = GENERIC_READ | GENERIC_WRITE | DELETE;
+    if want_acls {
+        access |= WRITE_DAC | WRITE_OWNER;
+        if root.can_system_security.load(Ordering::Relaxed) {
+            access |= ACCESS_SYSTEM_SECURITY;
+        }
+    }
+    let is_compressed = inode.is_compressed() && features.ntfs_compression;
+    // Skip pre-allocation for small blobs so NTFS keeps resident data inside the MFT record.
+    let alloc_size = if !is_sparse && !is_compressed && blob_size > SMALL_ALLOC_SKIP_BYTES {
+        i64::try_from(blob_size).ok()
+    } else {
+        None
+    };
+    let opts = if is_sequential {
+        FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let parent_h = lookup_hot_parent(hot_parents, pd.parent_plan_idx);
+    let mut collided = false;
+    let (handle, has_sys_sec) = loop {
+        let res = match parent_h {
+            Some(ph) => root.open_under_handle(
+                ph,
+                &pd.name_utf16,
+                access,
+                FILE_ATTRIBUTE_SYSTEM,
+                FILE_CREATE,
+                opts,
+                alloc_size,
+            ),
+            None => root.open_relative_with_alloc(
+                &pd.rel_path_utf16,
+                access,
+                FILE_ATTRIBUTE_SYSTEM,
+                FILE_CREATE,
+                opts,
+                alloc_size,
+            ),
+        };
+        match res {
+            Ok((h, _)) => break (h, (access & ACCESS_SYSTEM_SECURITY) != 0),
+            Err(STATUS_OBJECT_NAME_COLLISION) if !collided => {
+                collided = true;
+                delete_file_or_stream_at(root, parent_h, &pd.name_utf16, &pd.rel_path_utf16)?;
+            }
+            Err(status) if matches!(status, STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED) => {
+                if (access & ACCESS_SYSTEM_SECURITY) != 0 {
+                    if status == STATUS_PRIVILEGE_NOT_HELD {
+                        root.can_system_security.store(false, Ordering::Relaxed);
+                    }
+                    access &= !ACCESS_SYSTEM_SECURITY;
+                    continue;
+                }
+                if (access & WRITE_OWNER) != 0 {
+                    access &= !WRITE_OWNER;
+                    continue;
+                }
+                if (access & WRITE_DAC) != 0 {
+                    access &= !WRITE_DAC;
+                    continue;
+                }
+                return Err(nt_err("create file", &utf16_to_display(&pd.rel_path_utf16), status));
+            }
+            Err(status) => {
+                return Err(nt_err("create file", &utf16_to_display(&pd.rel_path_utf16), status));
+            }
+        }
+    };
+
+    if is_compressed != parent_is_compressed(pd.parent_plan_idx, plan, metadata, root)
+        && features.ntfs_compression
+    {
+        set_compression_direct(handle.as_raw(), &pd.rel_path_utf16, inode.is_compressed())?;
+    }
+    if is_sparse && features.sparse_files {
+        set_sparse_flag(handle.as_raw(), &pd.rel_path_utf16)?;
+    }
+    set_short_name_at(
+        handle.as_raw(),
+        root,
+        parent_h,
+        &pd.name_utf16,
+        &pd.rel_path_utf16,
+        &pd.short_name,
+        false,
+        features,
+        options,
+        &counters.short_name_failures,
+    )?;
+
+    Ok((handle, has_sys_sec))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_single_pass_handle(
+    h: HANDLE,
+    has_system_security: bool,
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    prepared_sds: &[Option<PreparedSecurityDescriptor>],
+    inode_idx: usize,
+    primary_pi: usize,
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+) -> Result<()> {
+    let pd = &plan.planned_dentries[primary_pi];
+    let inode = &metadata.inodes[inode_idx];
+
+    set_object_id(h, inode, features, &counters.object_id_failures);
+    set_windows_xattrs(
+        h,
+        root,
+        &pd.rel_path_utf16,
+        inode,
+        features,
+        &counters.xattr_failures,
+    )?;
+
+    let aliases = &plan.inode_aliases[inode_idx];
+    let sd_opt = if !options.no_acls && features.security_descriptors {
+        get_prepared_sd(prepared_sds, inode.security_id)
+    } else {
+        None
+    };
+
+    if aliases.len() <= 1 {
+        if let Some(prep) = sd_opt {
+            set_security_descriptor(
+                h,
+                &pd.rel_path_utf16,
+                prep,
+                has_system_security,
+                options,
+                &counters.sd_degraded,
+                &counters.sd_ignored,
+            )?;
+        }
+        apply_basic_info(h, &pd.rel_path_utf16, inode, false, options)?;
+        return Ok(());
+    }
+
+    let final_attrs = filtered_file_attributes(inode);
+    let is_readonly = (final_attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    let pre_link_attrs = if is_readonly {
+        let stripped = final_attrs & !FILE_ATTRIBUTE_READONLY;
+        if stripped == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            stripped
+        }
+    } else {
+        final_attrs
+    };
+
+    // Finalize timestamps/attributes before creating secondary hard links so NTFS populates
+    // each secondary alias's $FILE_NAME directory index entry with the final size & metadata.
+    apply_basic_info_with_attrs(h, &pd.rel_path_utf16, inode, pre_link_attrs, false, options)?;
+
+    for &alias_pi in aliases {
+        if alias_pi != primary_pi {
+            let apd = &plan.planned_dentries[alias_pi];
+            let ap_parent_h = lookup_hot_parent(hot_parents, apd.parent_plan_idx);
+            create_hard_link_at(
+                h,
+                root,
+                ap_parent_h,
+                &apd.name_utf16,
+                &apd.rel_path_utf16,
+            )?;
+            counters.hard_links_created.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    if is_readonly {
+        for &alias_pi in aliases {
+            if alias_pi == primary_pi {
+                continue;
+            }
+            let apd = &plan.planned_dentries[alias_pi];
+            let (ah, _, _) = open_dentry_via_hot(
+                root,
+                hot_parents,
+                apd,
+                FILE_WRITE_ATTRIBUTES,
+                0,
+                FILE_OPEN,
+                0,
+                None,
+            )
+            .map_err(|status| {
+                nt_err(
+                    "open hard link for readonly attribute",
+                    &utf16_to_display(&apd.rel_path_utf16),
+                    status,
+                )
+            })?;
+            apply_basic_info_with_attrs(
+                ah.as_raw(),
+                &apd.rel_path_utf16,
+                inode,
+                final_attrs,
+                false,
+                options,
+            )?;
+        }
+    }
+
+    if let Some(prep) = sd_opt {
+        set_security_descriptor(
+            h,
+            &pd.rel_path_utf16,
+            prep,
+            has_system_security,
+            options,
+            &counters.sd_degraded,
+            &counters.sd_ignored,
+        )?;
+    }
+
+    if is_readonly {
+        apply_basic_info_with_attrs(h, &pd.rel_path_utf16, inode, final_attrs, false, options)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_nondir_inode(
     root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -2493,7 +2720,7 @@ fn create_nondir_inode(
         let is_sparse = inode.is_sparse() && features.sparse_files;
         let (h, has_sys_sec) = create_single_pass_file(
             root,
-            dir_cache,
+            hot_parents,
             pd,
             inode,
             0,
@@ -2509,7 +2736,7 @@ fn create_nondir_inode(
             h.as_raw(),
             has_sys_sec,
             root,
-            dir_cache,
+            hot_parents,
             plan,
             metadata,
             prepared_sds,
@@ -2529,7 +2756,7 @@ fn create_nondir_inode(
     let access = GENERIC_READ | GENERIC_WRITE | DELETE;
     if features.hard_links {
         let pd = &plan.planned_dentries[primary_pi];
-        let parent_h = dir_cache.get_parent(pd.parent_plan_idx)?;
+        let parent_h = lookup_hot_parent(hot_parents, pd.parent_plan_idx);
         let h = supersede_file_or_stream_at(
             root,
             parent_h,
@@ -2562,7 +2789,7 @@ fn create_nondir_inode(
         for &alias_pi in aliases {
             if alias_pi != primary_pi {
                 let apd = &plan.planned_dentries[alias_pi];
-                let ap_parent_h = dir_cache.get_parent(apd.parent_plan_idx)?;
+                let ap_parent_h = lookup_hot_parent(hot_parents, apd.parent_plan_idx);
                 create_hard_link_at(
                     h.as_raw(),
                     root,
@@ -2580,7 +2807,7 @@ fn create_nondir_inode(
     } else {
         for &alias_pi in aliases {
             let apd = &plan.planned_dentries[alias_pi];
-            let parent_h = dir_cache.get_parent(apd.parent_plan_idx)?;
+            let parent_h = lookup_hot_parent(hot_parents, apd.parent_plan_idx);
             let h = supersede_file_or_stream_at(
                 root,
                 parent_h,
@@ -2694,28 +2921,31 @@ struct OpenStreamTarget {
 }
 
 fn open_stream_dentry(
-    dir_cache: &mut ParentDirCache<'_>,
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
     pd: &PlannedDentry,
     is_sparse: bool,
+    is_compressed: bool,
     blob_size: u64,
 ) -> Result<OpenStreamTarget> {
-    let (handle, _, _) = dir_cache
-        .open_dentry(
-            pd,
-            FILE_WRITE_DATA,
-            0,
-            FILE_OPEN_IF,
-            FILE_SEQUENTIAL_ONLY,
-            None,
+    let (handle, _, _) = open_dentry_via_hot(
+        root,
+        hot_parents,
+        pd,
+        FILE_WRITE_DATA,
+        0,
+        FILE_OPEN_IF,
+        FILE_SEQUENTIAL_ONLY,
+        None,
+    )
+    .map_err(|s| {
+        nt_err(
+            "open stream for writing",
+            &utf16_to_display(&pd.rel_path_utf16),
+            s,
         )
-        .map_err(|s| {
-            nt_err(
-                "open stream for writing",
-                &utf16_to_display(&pd.rel_path_utf16),
-                s,
-            )
-        })?;
-    if !is_sparse && blob_size > SMALL_ALLOC_SKIP_BYTES {
+    })?;
+    if !is_sparse && !is_compressed && blob_size > SMALL_ALLOC_SKIP_BYTES {
         set_allocation_size(handle.as_raw(), blob_size);
     }
     Ok(OpenStreamTarget {
@@ -2726,20 +2956,19 @@ fn open_stream_dentry(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_stream_target(
     root: &TargetRoot,
-    dir_cache: Option<&mut ParentDirCache<'_>>,
+    hot_parents: Option<&OnceLock<HotParentDirs>>,
     parent_plan_idx: Option<usize>,
     leaf_utf16: &[u16],
     rel_utf16: Vec<u16>,
     is_sparse: bool,
+    is_compressed: bool,
     is_named_stream: bool,
     blob_size: u64,
 ) -> Result<OpenStreamTarget> {
-    let parent_h = match dir_cache {
-        Some(dc) => dc.get_parent(parent_plan_idx)?,
-        None => None,
-    };
+    let parent_h = hot_parents.and_then(|hp| lookup_hot_parent(hp, parent_plan_idx));
     let opened = match parent_h {
         Some(ph) => root.open_under_handle(
             ph,
@@ -2764,7 +2993,7 @@ fn open_stream_target(
         if is_named_stream {
             set_sparse_flag(handle.as_raw(), &rel_utf16)?;
         }
-    } else if blob_size > SMALL_ALLOC_SKIP_BYTES {
+    } else if !is_compressed && blob_size > SMALL_ALLOC_SKIP_BYTES {
         set_allocation_size(handle.as_raw(), blob_size);
     }
     Ok(OpenStreamTarget {
@@ -2775,248 +3004,12 @@ fn open_stream_target(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_single_pass_file(
-    root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
-    pd: &PlannedDentry,
-    inode: &Inode,
-    blob_size: u64,
-    is_sparse: bool,
-    is_sequential: bool,
-    plan: &ApplyPlan,
-    metadata: &ImageMetadata,
-    features: SupportedFeatures,
-    options: &ApplyOptions,
-    counters: &BlobCounters,
-) -> Result<(OwnedHandle, bool)> {
-    let want_acls = !options.no_acls && features.security_descriptors;
-    let mut access = GENERIC_READ | GENERIC_WRITE | DELETE;
-    if want_acls {
-        access |= WRITE_DAC | WRITE_OWNER;
-        if root.can_system_security.load(Ordering::Relaxed) {
-            access |= ACCESS_SYSTEM_SECURITY;
-        }
-    }
-    let alloc_size = if !is_sparse && !inode.is_compressed() && blob_size > 0 {
-        i64::try_from(blob_size).ok()
-    } else {
-        None
-    };
-    let opts = if is_sequential {
-        FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY
-    } else {
-        FILE_NON_DIRECTORY_FILE
-    };
-    let parent_h = dir_cache.get_parent(pd.parent_plan_idx)?;
-    let mut collided = false;
-    let (handle, has_sys_sec) = loop {
-        let res = match parent_h {
-            Some(ph) => root.open_under_handle(
-                ph,
-                &pd.name_utf16,
-                access,
-                FILE_ATTRIBUTE_SYSTEM,
-                FILE_CREATE,
-                opts,
-                alloc_size,
-            ),
-            None => root.open_relative_with_alloc(
-                &pd.rel_path_utf16,
-                access,
-                FILE_ATTRIBUTE_SYSTEM,
-                FILE_CREATE,
-                opts,
-                alloc_size,
-            ),
-        };
-        match res {
-            Ok((h, _)) => break (h, (access & ACCESS_SYSTEM_SECURITY) != 0),
-            Err(STATUS_OBJECT_NAME_COLLISION) if !collided => {
-                collided = true;
-                delete_file_or_stream_at(root, parent_h, &pd.name_utf16, &pd.rel_path_utf16)?;
-            }
-            Err(status) if matches!(status, STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED) => {
-                if (access & ACCESS_SYSTEM_SECURITY) != 0 {
-                    if status == STATUS_PRIVILEGE_NOT_HELD {
-                        root.can_system_security.store(false, Ordering::Relaxed);
-                    }
-                    access &= !ACCESS_SYSTEM_SECURITY;
-                    continue;
-                }
-                if (access & WRITE_OWNER) != 0 {
-                    access &= !WRITE_OWNER;
-                    continue;
-                }
-                if (access & WRITE_DAC) != 0 {
-                    access &= !WRITE_DAC;
-                    continue;
-                }
-                return Err(nt_err("create file", &utf16_to_display(&pd.rel_path_utf16), status));
-            }
-            Err(status) => {
-                return Err(nt_err("create file", &utf16_to_display(&pd.rel_path_utf16), status));
-            }
-        }
-    };
-
-    if features.ntfs_compression
-        && inode.is_compressed() != parent_is_compressed(pd.parent_plan_idx, plan, metadata, root)
-    {
-        set_compression_direct(handle.as_raw(), &pd.rel_path_utf16, inode.is_compressed())?;
-    }
-    if is_sparse && features.sparse_files {
-        set_sparse_flag(handle.as_raw(), &pd.rel_path_utf16)?;
-    }
-    set_short_name_at(
-        handle.as_raw(),
-        root,
-        parent_h,
-        &pd.name_utf16,
-        &pd.rel_path_utf16,
-        &pd.short_name,
-        false,
-        features,
-        options,
-        &counters.short_name_failures,
-    )?;
-
-    Ok((handle, has_sys_sec))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_single_pass_handle(
-    h: HANDLE,
-    has_system_security: bool,
-    root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
-    plan: &ApplyPlan,
-    metadata: &ImageMetadata,
-    prepared_sds: &[Option<PreparedSecurityDescriptor>],
-    inode_idx: usize,
-    primary_pi: usize,
-    features: SupportedFeatures,
-    options: &ApplyOptions,
-    counters: &BlobCounters,
-) -> Result<()> {
-    let pd = &plan.planned_dentries[primary_pi];
-    let inode = &metadata.inodes[inode_idx];
-
-    set_object_id(h, inode, features, &counters.object_id_failures);
-    set_windows_xattrs(
-        h,
-        root,
-        &pd.rel_path_utf16,
-        inode,
-        features,
-        &counters.xattr_failures,
-    )?;
-
-    let aliases = &plan.inode_aliases[inode_idx];
-    let sd_opt = if !options.no_acls && features.security_descriptors {
-        get_prepared_sd(prepared_sds, inode.security_id)
-    } else {
-        None
-    };
-
-    if aliases.len() <= 1 {
-        if let Some(prep) = sd_opt {
-            set_security_descriptor(
-                h,
-                &pd.rel_path_utf16,
-                prep,
-                has_system_security,
-                options,
-                &counters.sd_degraded,
-                &counters.sd_ignored,
-            )?;
-        }
-        apply_basic_info(h, &pd.rel_path_utf16, inode, false, options)?;
-        return Ok(());
-    }
-
-    let final_attrs = filtered_file_attributes(inode);
-    let is_readonly = (final_attrs & FILE_ATTRIBUTE_READONLY) != 0;
-    let pre_link_attrs = if is_readonly {
-        let stripped = final_attrs & !FILE_ATTRIBUTE_READONLY;
-        if stripped == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            stripped
-        }
-    } else {
-        final_attrs
-    };
-
-    // Finalize timestamps/attributes before creating secondary hard links so NTFS populates
-    // each secondary alias's $FILE_NAME directory index entry with the final size & metadata.
-    apply_basic_info_with_attrs(h, &pd.rel_path_utf16, inode, pre_link_attrs, false, options)?;
-
-    for &alias_pi in aliases {
-        if alias_pi != primary_pi {
-            let apd = &plan.planned_dentries[alias_pi];
-            let ap_parent_h = dir_cache.get_parent(apd.parent_plan_idx)?;
-            create_hard_link_at(
-                h,
-                root,
-                ap_parent_h,
-                &apd.name_utf16,
-                &apd.rel_path_utf16,
-            )?;
-            counters.hard_links_created.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    if is_readonly {
-        for &alias_pi in aliases {
-            if alias_pi == primary_pi {
-                continue;
-            }
-            let apd = &plan.planned_dentries[alias_pi];
-            let (ah, _, _) = dir_cache
-                .open_dentry(apd, FILE_WRITE_ATTRIBUTES, 0, FILE_OPEN, 0, None)
-                .map_err(|status| {
-                    nt_err(
-                        "open hard link for readonly attribute",
-                        &utf16_to_display(&apd.rel_path_utf16),
-                        status,
-                    )
-                })?;
-            apply_basic_info_with_attrs(
-                ah.as_raw(),
-                &apd.rel_path_utf16,
-                inode,
-                final_attrs,
-                false,
-                options,
-            )?;
-        }
-    }
-
-    if let Some(prep) = sd_opt {
-        set_security_descriptor(
-            h,
-            &pd.rel_path_utf16,
-            prep,
-            has_system_security,
-            options,
-            &counters.sd_degraded,
-            &counters.sd_ignored,
-        )?;
-    }
-
-    if is_readonly {
-        apply_basic_info_with_attrs(h, &pd.rel_path_utf16, inode, final_attrs, false, options)?;
-    }
-
-    Ok(())
-}
-
 fn copy_nt_stream(
     root: &TargetRoot,
     src_rel: &[u16],
     dst_rel: &[u16],
     dst_sparse: bool,
+    dst_compressed: bool,
     dst_named: bool,
     blob_size: u64,
 ) -> Result<()> {
@@ -3037,6 +3030,7 @@ fn copy_nt_stream(
         dst_rel,
         dst_rel.to_vec(),
         dst_sparse,
+        dst_compressed,
         dst_named,
         blob_size,
     )?;
@@ -3228,14 +3222,14 @@ fn prepare_blob_outputs(
     targets: &[StreamTarget],
     blob_size: u64,
     root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     inode_class: &[NondirClass],
     features: SupportedFeatures,
     options: &ApplyOptions,
     counters: &BlobCounters,
-) -> Result<(Vec<OpenStreamTarget>, Vec<(Vec<u16>, bool, bool)>, bool, bool)> {
+) -> Result<(Vec<OpenStreamTarget>, Vec<(Vec<u16>, bool, bool, bool)>, bool, bool)> {
     let mut open_handles = Vec::new();
     let mut overflow = Vec::new();
     let mut need_reparse_buf = false;
@@ -3249,6 +3243,7 @@ fn prepare_blob_outputs(
             &target.alias_plan_idxs
         };
         let is_sparse = inode.is_sparse() && features.sparse_files;
+        let is_compressed = inode.is_compressed() && features.ntfs_compression;
         match &target.kind {
             TargetStreamKind::UnnamedData => {
                 if inode_class[target.inode_idx] == NondirClass::SinglePass
@@ -3258,7 +3253,7 @@ fn prepare_blob_outputs(
                     let pd = &plan.planned_dentries[pi];
                     let (h, has_sys_sec) = create_single_pass_file(
                         root,
-                        dir_cache,
+                        hot_parents,
                         pd,
                         inode,
                         blob_size,
@@ -3281,13 +3276,15 @@ fn prepare_blob_outputs(
                         let pd = &plan.planned_dentries[pi];
                         if open_handles.len() < MAX_DIRECT_HANDLES {
                             open_handles.push(open_stream_dentry(
-                                dir_cache,
+                                root,
+                                hot_parents,
                                 pd,
                                 is_sparse,
+                                is_compressed,
                                 blob_size,
                             )?);
                         } else {
-                            overflow.push((pd.rel_path_utf16.clone(), is_sparse, false));
+                            overflow.push((pd.rel_path_utf16.clone(), is_sparse, is_compressed, false));
                         }
                     }
                 }
@@ -3300,16 +3297,17 @@ fn prepare_blob_outputs(
                     if open_handles.len() < MAX_DIRECT_HANDLES {
                         open_handles.push(open_stream_target(
                             root,
-                            Some(dir_cache),
+                            Some(hot_parents),
                             pd.parent_plan_idx,
                             &leaf,
                             rel,
                             is_sparse,
+                            is_compressed,
                             true,
                             blob_size,
                         )?);
                     } else {
-                        overflow.push((rel, is_sparse, true));
+                        overflow.push((rel, is_sparse, is_compressed, true));
                     }
                 }
             }
@@ -3326,10 +3324,10 @@ fn finalize_blob_outputs(
     targets: &[StreamTarget],
     blob_size: u64,
     open_handles: Vec<OpenStreamTarget>,
-    overflow: Vec<(Vec<u16>, bool, bool)>,
+    overflow: Vec<(Vec<u16>, bool, bool, bool)>,
     mem_buf: Option<&[u8]>,
     root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -3349,7 +3347,7 @@ fn finalize_blob_outputs(
                 oh.handle.as_raw(),
                 has_sys_sec,
                 root,
-                dir_cache,
+                hot_parents,
                 plan,
                 metadata,
                 prepared_sds,
@@ -3367,8 +3365,16 @@ fn finalize_blob_outputs(
     drop(open_handles);
 
     if let Some(src_rel) = &first_data_rel {
-        for (dst_rel, dst_sparse, dst_named) in overflow {
-            copy_nt_stream(root, src_rel, &dst_rel, dst_sparse, dst_named, blob_size)?;
+        for (dst_rel, dst_sparse, dst_compressed, dst_named) in overflow {
+            copy_nt_stream(
+                root,
+                src_rel,
+                &dst_rel,
+                dst_sparse,
+                dst_compressed,
+                dst_named,
+                blob_size,
+            )?;
         }
     }
 
@@ -3452,7 +3458,7 @@ fn extract_non_solid_job(
     archive: &WimArchive,
     job: &NonSolidJob,
     root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -3488,7 +3494,7 @@ fn extract_non_solid_job(
         &job.targets,
         blob_size,
         root,
-        dir_cache,
+        hot_parents,
         plan,
         metadata,
         inode_class,
@@ -3540,7 +3546,7 @@ fn extract_non_solid_job(
         overflow,
         mem_buf.as_deref(),
         root,
-        dir_cache,
+        hot_parents,
         plan,
         metadata,
         prepared_sds,
@@ -3556,6 +3562,7 @@ fn extract_non_solid_job(
 fn extract_non_solid_phase(
     archive: &WimArchive,
     root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -3569,13 +3576,12 @@ fn extract_non_solid_phase(
     let ns_count = plan.non_solid_jobs.len();
     if eff_threads <= 1 || ns_count <= 1 {
         let mut dec = MsCompressDecompressor::new();
-        let mut dir_cache = ParentDirCache::new(root, plan);
         for job in &plan.non_solid_jobs {
             extract_non_solid_job(
                 archive,
                 job,
                 root,
-                &mut dir_cache,
+                hot_parents,
                 plan,
                 metadata,
                 prepared_sds,
@@ -3598,7 +3604,6 @@ fn extract_non_solid_phase(
         for _ in 0..workers {
             handles.push(s.spawn(|| -> Result<()> {
                 let mut dec = MsCompressDecompressor::new();
-                let mut dir_cache = ParentDirCache::new(root, plan);
                 while !abort.load(Ordering::Relaxed) && !reporter.is_cancelled() {
                     let idx = next_ns.fetch_add(1, Ordering::Relaxed);
                     if idx >= ns_count {
@@ -3608,7 +3613,7 @@ fn extract_non_solid_phase(
                         archive,
                         &plan.non_solid_jobs[idx],
                         root,
-                        &mut dir_cache,
+                        hot_parents,
                         plan,
                         metadata,
                         prepared_sds,
@@ -3635,22 +3640,7 @@ fn extract_non_solid_phase(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_in_memory_solid_blob(
-    job: &SolidBlobJob,
-    data: &[u8],
-    root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
-    plan: &ApplyPlan,
-    metadata: &ImageMetadata,
-    prepared_sds: &[Option<PreparedSecurityDescriptor>],
-    inode_class: &[NondirClass],
-    features: SupportedFeatures,
-    options: &ApplyOptions,
-    counters: &BlobCounters,
-    reporter: &ProgressReporter,
-) -> Result<()> {
-    reporter.check_cancelled()?;
+fn verify_solid_blob_hash(job: &SolidBlobJob, data: &[u8], options: &ApplyOptions) -> Result<()> {
     if options.verify_hashes {
         let actual: [u8; 20] = Sha1::digest(data).into();
         if actual != job.hash {
@@ -3661,6 +3651,26 @@ fn extract_in_memory_solid_blob(
             });
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_in_memory_solid_blob(
+    job: &SolidBlobJob,
+    data: &[u8],
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    prepared_sds: &[Option<PreparedSecurityDescriptor>],
+    inode_class: &[NondirClass],
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+    reporter: &ProgressReporter,
+) -> Result<()> {
+    reporter.check_cancelled()?;
+    verify_solid_blob_hash(job, data, options)?;
 
     for target in &job.targets {
         let inode = &metadata.inodes[target.inode_idx];
@@ -3675,6 +3685,7 @@ fn extract_in_memory_solid_blob(
             &target.alias_plan_idxs
         };
         let is_sparse = inode.is_sparse() && features.sparse_files;
+        let is_compressed = inode.is_compressed() && features.ntfs_compression;
 
         match &target.kind {
             TargetStreamKind::UnnamedData => {
@@ -3683,7 +3694,7 @@ fn extract_in_memory_solid_blob(
                     let pd = &plan.planned_dentries[pi];
                     let (h, has_sys_sec) = create_single_pass_file(
                         root,
-                        dir_cache,
+                        hot_parents,
                         pd,
                         inode,
                         job.size,
@@ -3707,7 +3718,7 @@ fn extract_in_memory_solid_blob(
                         h.as_raw(),
                         has_sys_sec,
                         root,
-                        dir_cache,
+                        hot_parents,
                         plan,
                         metadata,
                         prepared_sds,
@@ -3720,7 +3731,14 @@ fn extract_in_memory_solid_blob(
                 } else {
                     for &pi in aliases {
                         let pd = &plan.planned_dentries[pi];
-                        let oh = open_stream_dentry(dir_cache, pd, is_sparse, job.size)?;
+                        let oh = open_stream_dentry(
+                            root,
+                            hot_parents,
+                            pd,
+                            is_sparse,
+                            is_compressed,
+                            job.size,
+                        )?;
                         if oh.is_sparse {
                             write_sparse_chunks(data, 0, |off, b| {
                                 nt_write_all_at(oh.handle.as_raw(), b, off, &oh.rel_utf16)
@@ -3746,11 +3764,12 @@ fn extract_in_memory_solid_blob(
                     let rel = make_ads_rel_path(&pd.rel_path_utf16, sname);
                     let oh = open_stream_target(
                         root,
-                        Some(dir_cache),
+                        Some(hot_parents),
                         pd.parent_plan_idx,
                         &leaf,
                         rel,
                         is_sparse,
+                        is_compressed,
                         true,
                         job.size,
                     )?;
@@ -3808,10 +3827,13 @@ struct ChunkSlicePtr {
     ptr: *const u8,
     len: usize,
     chunk_start: u64,
+    jobs_ptr: *const usize,
+    jobs_len: usize,
 }
 
-// SAFETY: `ChunkSlicePtr` is accessed by pool workers strictly while `SolidWriterPool::dispatch`
-// blocks on `cv_done` until `active_workers == 0`, guaranteeing the slice outlives worker use.
+// SAFETY: `ChunkSlicePtr` (`ptr` and `jobs_ptr`) is accessed by pool workers strictly while
+// `SolidWriterPool::dispatch_with` (or its `DispatchGuard`) blocks on `cv_done` until
+// `active_workers == 0`, guaranteeing both slices outlive worker use across return and unwind.
 unsafe impl Send for ChunkSlicePtr {}
 unsafe impl Sync for ChunkSlicePtr {}
 
@@ -3819,19 +3841,19 @@ struct SolidPoolState {
     generation: u64,
     shutdown: bool,
     chunk: Option<ChunkSlicePtr>,
-    jobs: Vec<usize>,
-    next_job: usize,
-    batch_size: usize,
     active_workers: usize,
     first_err: Option<WimError>,
 }
 
 struct SolidPoolShared<'scope, 'a> {
     splan_blobs: &'scope [SolidBlobJob],
+    next_job: AtomicUsize,
+    abort: AtomicBool,
     state: Mutex<SolidPoolState>,
     cv_work: Condvar,
     cv_done: Condvar,
     root: &'a TargetRoot,
+    hot_parents: &'a OnceLock<HotParentDirs>,
     plan: &'a ApplyPlan,
     metadata: &'a ImageMetadata,
     prepared_sds: &'a [Option<PreparedSecurityDescriptor>],
@@ -3850,6 +3872,7 @@ struct WorkerActiveGuard<'scope, 'a> {
 impl Drop for WorkerActiveGuard<'_, '_> {
     fn drop(&mut self) {
         if self.armed {
+            self.shared.abort.store(true, Ordering::Release);
             if let Ok(mut st) = self.shared.state.lock() {
                 if st.first_err.is_none() {
                     st.first_err = Some(WimError::Apply("solid fan-out worker panicked".into()));
@@ -3859,6 +3882,23 @@ impl Drop for WorkerActiveGuard<'_, '_> {
                     st.chunk = None;
                     self.shared.cv_done.notify_one();
                 }
+            }
+        }
+    }
+}
+
+struct DispatchGuard<'p, 'scope, 'a> {
+    shared: &'p SolidPoolShared<'scope, 'a>,
+    armed: bool,
+}
+
+impl Drop for DispatchGuard<'_, '_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.abort.store(true, Ordering::Release);
+            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            while st.active_workers > 0 {
+                st = self.shared.cv_done.wait(st).unwrap_or_else(|p| p.into_inner());
             }
         }
     }
@@ -3879,8 +3919,6 @@ impl<'scope, 'a> SolidWriterPool<'scope, 'a> {
         let mut handles = Vec::with_capacity(fanout);
         for _ in 0..fanout {
             handles.push(s.spawn(move || {
-                let mut dir_cache = ParentDirCache::new(shared.root, shared.plan);
-                let mut local_batch: Vec<usize> = Vec::with_capacity(32);
                 let mut seen_gen = 0u64;
 
                 loop {
@@ -3897,73 +3935,57 @@ impl<'scope, 'a> SolidWriterPool<'scope, 'a> {
                     };
 
                     let mut active_guard = WorkerActiveGuard { shared, armed: true };
-                    loop {
-                        local_batch.clear();
-                        {
-                            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if st.first_err.is_none()
-                                && !shared.reporter.is_cancelled()
-                                && st.next_job < st.jobs.len()
-                            {
-                                let end = (st.next_job + st.batch_size).min(st.jobs.len());
-                                local_batch.extend_from_slice(&st.jobs[st.next_job..end]);
-                                st.next_job = end;
-                            } else {
-                                st.active_workers -= 1;
-                                if st.active_workers == 0 {
-                                    st.chunk = None;
-                                    shared.cv_done.notify_one();
-                                }
-                                active_guard.armed = false;
-                                break;
-                            }
-                        }
+                    let chunk_slice = unsafe {
+                        core::slice::from_raw_parts(chunk_ptr.ptr, chunk_ptr.len)
+                    };
+                    let mut err_opt: Option<WimError> = None;
 
-                        let mut err_opt: Option<WimError> = None;
-                        let chunk_slice = unsafe {
-                            core::slice::from_raw_parts(chunk_ptr.ptr, chunk_ptr.len)
-                        };
-                        for &job_idx in &local_batch {
-                            let job = &shared.splan_blobs[job_idx];
-                            let rel_s = (job.offset_in_res - chunk_ptr.chunk_start) as usize;
-                            let rel_e = rel_s + job.size as usize;
-                            if let Err(e) = extract_in_memory_solid_blob(
-                                job,
-                                &chunk_slice[rel_s..rel_e],
-                                shared.root,
-                                &mut dir_cache,
-                                shared.plan,
-                                shared.metadata,
-                                shared.prepared_sds,
-                                shared.inode_class,
-                                shared.features,
-                                shared.options,
-                                shared.counters,
-                                shared.reporter,
-                            ) {
-                                err_opt = Some(e);
-                                break;
-                            }
-                            if let Err(e) = shared.reporter.maybe_emit(ApplyPhase::ExtractingData) {
-                                err_opt = Some(e);
-                                break;
-                            }
+                    while !shared.abort.load(Ordering::Acquire) && !shared.reporter.is_cancelled() {
+                        let idx = shared.next_job.fetch_add(1, Ordering::Relaxed);
+                        if idx >= chunk_ptr.jobs_len {
+                            break;
                         }
-
-                        if let Some(e) = err_opt {
-                            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if st.first_err.is_none() {
-                                st.first_err = Some(e);
-                            }
-                            st.active_workers -= 1;
-                            if st.active_workers == 0 {
-                                st.chunk = None;
-                                shared.cv_done.notify_one();
-                            }
-                            active_guard.armed = false;
+                        let job_idx = unsafe { *chunk_ptr.jobs_ptr.add(idx) };
+                        let job = &shared.splan_blobs[job_idx];
+                        let rel_s = (job.offset_in_res - chunk_ptr.chunk_start) as usize;
+                        let rel_e = rel_s + job.size as usize;
+                        if let Err(e) = extract_in_memory_solid_blob(
+                            job,
+                            &chunk_slice[rel_s..rel_e],
+                            shared.root,
+                            shared.hot_parents,
+                            shared.plan,
+                            shared.metadata,
+                            shared.prepared_sds,
+                            shared.inode_class,
+                            shared.features,
+                            shared.options,
+                            shared.counters,
+                            shared.reporter,
+                        ) {
+                            shared.abort.store(true, Ordering::Release);
+                            err_opt = Some(e);
+                            break;
+                        }
+                        if let Err(e) = shared.reporter.maybe_emit(ApplyPhase::ExtractingData) {
+                            shared.abort.store(true, Ordering::Release);
+                            err_opt = Some(e);
                             break;
                         }
                     }
+
+                    let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(e) = err_opt {
+                        if st.first_err.is_none() {
+                            st.first_err = Some(e);
+                        }
+                    }
+                    st.active_workers -= 1;
+                    if st.active_workers == 0 {
+                        st.chunk = None;
+                        shared.cv_done.notify_one();
+                    }
+                    active_guard.armed = false;
                 }
             }));
         }
@@ -3974,22 +3996,44 @@ impl<'scope, 'a> SolidWriterPool<'scope, 'a> {
         }
     }
 
-    fn dispatch(&self, chunk_data: &[u8], chunk_start: u64, jobs: &mut Vec<usize>) -> Result<()> {
-        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        core::mem::swap(&mut st.jobs, jobs);
-        jobs.clear();
-        st.next_job = 0;
-        st.batch_size = (st.jobs.len() / (self.fanout * 4)).clamp(4, 32);
-        st.first_err = None;
-        st.active_workers = self.fanout;
-        st.chunk = Some(ChunkSlicePtr {
-            ptr: chunk_data.as_ptr(),
-            len: chunk_data.len(),
-            chunk_start,
-        });
-        st.generation = st.generation.wrapping_add(1);
-        self.shared.cv_work.notify_all();
+    fn dispatch_with<F>(
+        &self,
+        chunk_data: &[u8],
+        chunk_start: u64,
+        jobs: &[usize],
+        on_main: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.shared.next_job.store(0, Ordering::Relaxed);
+        self.shared.abort.store(false, Ordering::Release);
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.first_err = None;
+            st.active_workers = self.fanout;
+            st.chunk = Some(ChunkSlicePtr {
+                ptr: chunk_data.as_ptr(),
+                len: chunk_data.len(),
+                chunk_start,
+                jobs_ptr: jobs.as_ptr(),
+                jobs_len: jobs.len(),
+            });
+            st.generation = st.generation.wrapping_add(1);
+            self.shared.cv_work.notify_all();
+        }
 
+        let mut guard = DispatchGuard {
+            shared: self.shared,
+            armed: true,
+        };
+
+        let main_res = on_main();
+        if main_res.is_err() {
+            self.shared.abort.store(true, Ordering::Release);
+        }
+
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
         while st.active_workers > 0 {
             st = self
                 .shared
@@ -3997,6 +4041,9 @@ impl<'scope, 'a> SolidWriterPool<'scope, 'a> {
                 .wait(st)
                 .unwrap_or_else(|p| p.into_inner());
         }
+        guard.armed = false;
+
+        main_res?;
         if let Some(e) = st.first_err.take() {
             return Err(e);
         }
@@ -4018,10 +4065,274 @@ impl Drop for SolidWriterPool<'_, '_> {
     }
 }
 
+#[inline]
+fn write_single_open_handle(oh: &OpenStreamTarget, slice: &[u8], blob_off: u64) -> Result<()> {
+    if oh.is_sparse {
+        write_sparse_chunks(slice, blob_off, |w_off, b| {
+            nt_write_all_at(oh.handle.as_raw(), b, w_off, &oh.rel_utf16)
+        })
+    } else {
+        nt_write_all_at(oh.handle.as_raw(), slice, blob_off, &oh.rel_utf16)
+    }
+}
+
+fn write_spanning_slice(
+    open_handles: &[OpenStreamTarget],
+    hasher: &mut Option<Sha1>,
+    mem_buf: &mut Option<Vec<u8>>,
+    slice: &[u8],
+    blob_off: u64,
+    allow_parallel: bool,
+) -> Result<()> {
+    if let Some(mb) = mem_buf {
+        mb.extend_from_slice(slice);
+    }
+    let parallel_multi =
+        allow_parallel && open_handles.len() >= 2 && slice.len() >= SPAN_PARALLEL_WRITE_MIN_BYTES;
+    let parallel_single_hash =
+        allow_parallel && open_handles.len() == 1 && hasher.is_some() && slice.len() >= 4 * 1024 * 1024;
+    if !parallel_multi && !parallel_single_hash {
+        if let Some(h) = hasher {
+            h.update(slice);
+        }
+        for oh in open_handles {
+            write_single_open_handle(oh, slice, blob_off)?;
+        }
+        return Ok(());
+    }
+
+    let next_oh = AtomicUsize::new(0);
+    let abort_w = AtomicBool::new(false);
+    std::thread::scope(|s| -> Result<()> {
+        let hash_handle = hasher.as_mut().map(|h| {
+            s.spawn(move || {
+                h.update(slice);
+            })
+        });
+
+        let extra_writers = if open_handles.len() >= 2 {
+            open_handles.len().min(4) - 1
+        } else {
+            0
+        };
+        let run_writes = || -> Result<()> {
+            while !abort_w.load(Ordering::Relaxed) {
+                let idx = next_oh.fetch_add(1, Ordering::Relaxed);
+                if idx >= open_handles.len() {
+                    break;
+                }
+                if let Err(e) = write_single_open_handle(&open_handles[idx], slice, blob_off) {
+                    abort_w.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        };
+
+        let mut writer_handles = Vec::with_capacity(extra_writers);
+        for _ in 0..extra_writers {
+            writer_handles.push(s.spawn(run_writes));
+        }
+        let mut first_err = run_writes().err();
+        for wh in writer_handles {
+            match wh.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(WimError::Apply("spanning write worker panicked".into()));
+                    }
+                }
+            }
+        }
+        if let Some(hh) = hash_handle {
+            if hh.join().is_err() && first_err.is_none() {
+                first_err = Some(WimError::Apply("spanning hash worker panicked".into()));
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
+}
+
+struct ActiveSolidBlob<'a> {
+    job: &'a SolidBlobJob,
+    end: u64,
+    hasher: Option<Sha1>,
+    open_handles: Vec<OpenStreamTarget>,
+    overflow: Vec<(Vec<u16>, bool, bool, bool)>,
+    mem_buf: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_active_solid_blob(
+    mut act: ActiveSolidBlob<'_>,
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    prepared_sds: &[Option<PreparedSecurityDescriptor>],
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+    reporter: &ProgressReporter,
+) -> Result<()> {
+    if let Some(h) = act.hasher.take() {
+        let actual: [u8; 20] = h.finalize().into();
+        if actual != act.job.hash {
+            return Err(WimError::HashMismatch {
+                expected: act.job.hash,
+                actual,
+                context: format!("solid blob #{}", act.job.blob_idx),
+            });
+        }
+    }
+    finalize_blob_outputs(
+        &act.job.targets,
+        act.job.size,
+        act.open_handles,
+        act.overflow,
+        act.mem_buf.as_deref(),
+        root,
+        hot_parents,
+        plan,
+        metadata,
+        prepared_sds,
+        features,
+        options,
+        counters,
+        reporter,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_spanning_blobs<'splan>(
+    active: &mut Vec<ActiveSolidBlob<'splan>>,
+    splan_blobs: &'splan [SolidBlobJob],
+    new_ids: &[usize],
+    chunk_start: u64,
+    chunk_data: &[u8],
+    allow_parallel: bool,
+    root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
+    plan: &ApplyPlan,
+    metadata: &ImageMetadata,
+    prepared_sds: &[Option<PreparedSecurityDescriptor>],
+    inode_class: &[NondirClass],
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+    reporter: &ProgressReporter,
+) -> Result<()> {
+    let chunk_end = chunk_start + chunk_data.len() as u64;
+    let mut still_active = Vec::with_capacity(active.len());
+    for mut act in active.drain(..) {
+        let overlap_start = chunk_start.max(act.job.offset_in_res);
+        let overlap_end = chunk_end.min(act.end);
+        if overlap_start < overlap_end {
+            let rel_s = (overlap_start - chunk_start) as usize;
+            let rel_e = (overlap_end - chunk_start) as usize;
+            let blob_off = overlap_start - act.job.offset_in_res;
+            write_spanning_slice(
+                &act.open_handles,
+                &mut act.hasher,
+                &mut act.mem_buf,
+                &chunk_data[rel_s..rel_e],
+                blob_off,
+                allow_parallel,
+            )?;
+        }
+
+        if act.end <= chunk_end {
+            finish_active_solid_blob(
+                act,
+                root,
+                hot_parents,
+                plan,
+                metadata,
+                prepared_sds,
+                features,
+                options,
+                counters,
+                reporter,
+            )?;
+        } else {
+            still_active.push(act);
+        }
+    }
+    *active = still_active;
+
+    for &job_idx in new_ids {
+        let job = &splan_blobs[job_idx];
+        let end = job.offset_in_res + job.size;
+        let (open_handles, overflow, need_rp, need_efs) = prepare_blob_outputs(
+            &job.targets,
+            job.size,
+            root,
+            hot_parents,
+            plan,
+            metadata,
+            inode_class,
+            features,
+            options,
+            counters,
+        )?;
+        let mut act = ActiveSolidBlob {
+            job,
+            end,
+            hasher: options.verify_hashes.then(Sha1::new),
+            open_handles,
+            overflow,
+            mem_buf: (need_rp || need_efs)
+                .then(|| Vec::with_capacity(job.size.min(64 * 1024) as usize)),
+        };
+        let overlap_start = chunk_start.max(job.offset_in_res);
+        let overlap_end = chunk_end.min(end);
+        if overlap_start < overlap_end {
+            let rel_s = (overlap_start - chunk_start) as usize;
+            let rel_e = (overlap_end - chunk_start) as usize;
+            let blob_off = overlap_start - job.offset_in_res;
+            write_spanning_slice(
+                &act.open_handles,
+                &mut act.hasher,
+                &mut act.mem_buf,
+                &chunk_data[rel_s..rel_e],
+                blob_off,
+                allow_parallel,
+            )?;
+        }
+        if end <= chunk_end {
+            finish_active_solid_blob(
+                act,
+                root,
+                hot_parents,
+                plan,
+                metadata,
+                prepared_sds,
+                features,
+                options,
+                counters,
+                reporter,
+            )?;
+        } else {
+            active.push(act);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_single_solid_resource<FSetup>(
     archive: &WimArchive,
     root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     splan: &SolidResourcePlan,
     metadata: &ImageMetadata,
@@ -4043,32 +4354,23 @@ where
         .max_solid_in_flight
         .or_else(|| Some((1024 * 1024 * 1024 / cs).clamp(2, 12)));
 
-    struct ActiveSolidBlob<'a> {
-        job: &'a SolidBlobJob,
-        end: u64,
-        hasher: Option<Sha1>,
-        open_handles: Vec<OpenStreamTarget>,
-        overflow: Vec<(Vec<u16>, bool, bool)>,
-        mem_buf: Option<Vec<u8>>,
-    }
-
     let fanout = eff_threads.min(8);
-    let use_pool = fanout > 1 && splan.blobs.len() >= 4;
+    let use_pool = fanout > 1 && splan.blobs.len() >= 2;
     let shared = SolidPoolShared {
         splan_blobs: &splan.blobs,
+        next_job: AtomicUsize::new(0),
+        abort: AtomicBool::new(false),
         state: Mutex::new(SolidPoolState {
             generation: 0,
             shutdown: false,
             chunk: None,
-            jobs: Vec::new(),
-            next_job: 0,
-            batch_size: 4,
             active_workers: 0,
             first_err: None,
         }),
         cv_work: Condvar::new(),
         cv_done: Condvar::new(),
         root,
+        hot_parents,
         plan,
         metadata,
         prepared_sds,
@@ -4082,7 +4384,7 @@ where
     let mut active: Vec<ActiveSolidBlob<'_>> = Vec::new();
     let mut blob_cursor = 0usize;
     let mut contained: Vec<usize> = Vec::new();
-    let mut consumer_dir_cache = ParentDirCache::new(root, plan);
+    let mut new_spanning: Vec<usize> = Vec::new();
 
     std::thread::scope(|s| -> Result<()> {
         let pool = use_pool.then(|| SolidWriterPool::spawn(s, &shared, fanout));
@@ -4098,66 +4400,7 @@ where
                 reporter.check_cancelled()?;
                 let chunk_end = chunk_start + chunk_data.len() as u64;
                 contained.clear();
-
-                let mut still_active = Vec::with_capacity(active.len());
-                for mut act in active.drain(..) {
-                    let overlap_start = chunk_start.max(act.job.offset_in_res);
-                    let overlap_end = chunk_end.min(act.end);
-                    if overlap_start < overlap_end {
-                        let rel_s = (overlap_start - chunk_start) as usize;
-                        let rel_e = (overlap_end - chunk_start) as usize;
-                        let slice = &chunk_data[rel_s..rel_e];
-                        let blob_off = overlap_start - act.job.offset_in_res;
-                        if let Some(h) = &mut act.hasher {
-                            h.update(slice);
-                        }
-                        if let Some(mb) = &mut act.mem_buf {
-                            mb.extend_from_slice(slice);
-                        }
-                        for oh in &act.open_handles {
-                            if oh.is_sparse {
-                                write_sparse_chunks(slice, blob_off, |w_off, b| {
-                                    nt_write_all_at(oh.handle.as_raw(), b, w_off, &oh.rel_utf16)
-                                })?;
-                            } else {
-                                nt_write_all_at(oh.handle.as_raw(), slice, blob_off, &oh.rel_utf16)?;
-                            }
-                        }
-                    }
-
-                    if act.end <= chunk_end {
-                        if let Some(h) = act.hasher.take() {
-                            let actual: [u8; 20] = h.finalize().into();
-                            if actual != act.job.hash {
-                                return Err(WimError::HashMismatch {
-                                    expected: act.job.hash,
-                                    actual,
-                                    context: format!("solid blob #{}", act.job.blob_idx),
-                                });
-                            }
-                        }
-                        finalize_blob_outputs(
-                            &act.job.targets,
-                            act.job.size,
-                            act.open_handles,
-                            act.overflow,
-                            act.mem_buf.as_deref(),
-                            root,
-                            &mut consumer_dir_cache,
-                            plan,
-                            metadata,
-                            prepared_sds,
-                            features,
-                            options,
-                            counters,
-                            reporter,
-                            false,
-                        )?;
-                    } else {
-                        still_active.push(act);
-                    }
-                }
-                active = still_active;
+                new_spanning.clear();
 
                 while blob_cursor < splan.blobs.len()
                     && splan.blobs[blob_cursor].offset_in_res < chunk_end
@@ -4171,61 +4414,66 @@ where
                     }
                     if job.offset_in_res >= chunk_start && end <= chunk_end {
                         contained.push(job_idx);
-                        continue;
+                    } else {
+                        new_spanning.push(job_idx);
                     }
+                }
 
-                    let (open_handles, overflow, need_rp, need_efs) = prepare_blob_outputs(
-                        &job.targets,
-                        job.size,
+                let has_spanning = !active.is_empty() || !new_spanning.is_empty();
+                if let Some(pool_ref) = pool
+                    .as_ref()
+                    .filter(|_| !contained.is_empty() && (contained.len() >= 2 || has_spanning))
+                {
+                    if contained.len() >= 2 {
+                        contained.sort_by(|&a, &b| {
+                            let wa = splan.blobs[a]
+                                .size
+                                .saturating_mul(splan.blobs[a].targets.len() as u64);
+                            let wb = splan.blobs[b]
+                                .size
+                                .saturating_mul(splan.blobs[b].targets.len() as u64);
+                            wb.cmp(&wa)
+                        });
+                    }
+                    pool_ref.dispatch_with(chunk_data, chunk_start, &contained, || {
+                        process_spanning_blobs(
+                            &mut active,
+                            &splan.blobs,
+                            &new_spanning,
+                            chunk_start,
+                            chunk_data,
+                            false,
+                            root,
+                            hot_parents,
+                            plan,
+                            metadata,
+                            prepared_sds,
+                            inode_class,
+                            features,
+                            options,
+                            counters,
+                            reporter,
+                        )
+                    })?;
+                } else {
+                    process_spanning_blobs(
+                        &mut active,
+                        &splan.blobs,
+                        &new_spanning,
+                        chunk_start,
+                        chunk_data,
+                        true,
                         root,
-                        &mut consumer_dir_cache,
+                        hot_parents,
                         plan,
                         metadata,
+                        prepared_sds,
                         inode_class,
                         features,
                         options,
                         counters,
+                        reporter,
                     )?;
-                    let mut act = ActiveSolidBlob {
-                        job,
-                        end,
-                        hasher: options.verify_hashes.then(Sha1::new),
-                        open_handles,
-                        overflow,
-                        mem_buf: (need_rp || need_efs)
-                            .then(|| Vec::with_capacity(job.size.min(64 * 1024) as usize)),
-                    };
-                    let rel_s = (job.offset_in_res - chunk_start) as usize;
-                    let slice = &chunk_data[rel_s..];
-                    if let Some(h) = &mut act.hasher {
-                        h.update(slice);
-                    }
-                    if let Some(mb) = &mut act.mem_buf {
-                        mb.extend_from_slice(slice);
-                    }
-                    for oh in &act.open_handles {
-                        if oh.is_sparse {
-                            write_sparse_chunks(slice, 0, |w_off, b| {
-                                nt_write_all_at(oh.handle.as_raw(), b, w_off, &oh.rel_utf16)
-                            })?;
-                        } else {
-                            nt_write_all_at(oh.handle.as_raw(), slice, 0, &oh.rel_utf16)?;
-                        }
-                    }
-                    active.push(act);
-                }
-
-                if let Some(pool_ref) = pool.as_ref().filter(|_| contained.len() >= 4) {
-                    contained.sort_by_key(|&job_idx| {
-                        splan.blobs[job_idx].targets.first().map(|t| {
-                            (
-                                plan.planned_dentries[t.primary_plan_idx].parent_plan_idx,
-                                t.primary_plan_idx,
-                            )
-                        })
-                    });
-                    pool_ref.dispatch(chunk_data, chunk_start, &mut contained)?;
-                } else {
                     for &job_idx in &contained {
                         reporter.check_cancelled()?;
                         let job = &splan.blobs[job_idx];
@@ -4235,7 +4483,7 @@ where
                             job,
                             &chunk_data[rel_s..rel_e],
                             root,
-                            &mut consumer_dir_cache,
+                            hot_parents,
                             plan,
                             metadata,
                             prepared_sds,
@@ -4268,6 +4516,7 @@ where
 fn extract_solid_phase(
     archive: &WimArchive,
     root: &TargetRoot,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -4282,6 +4531,7 @@ fn extract_solid_phase(
         extract_single_solid_resource(
             archive,
             root,
+            hot_parents,
             plan,
             splan,
             metadata,
@@ -4499,20 +4749,13 @@ fn set_security_descriptor(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_metadata_at(
+fn open_metadata_handle_at(
     root: &TargetRoot,
     parent_h: Option<HANDLE>,
     leaf_utf16: &[u16],
     rel_utf16: &[u16],
-    inode: &Inode,
-    is_root: bool,
-    prepared_sds: &[Option<PreparedSecurityDescriptor>],
-    features: SupportedFeatures,
-    options: &ApplyOptions,
-    counters: &BlobCounters,
-) -> Result<()> {
-    let want_acls = !options.no_acls && features.security_descriptors;
+    want_acls: bool,
+) -> Result<(OwnedHandle, bool)> {
     let mut perms = FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
     if want_acls {
         perms |= WRITE_DAC | WRITE_OWNER;
@@ -4520,13 +4763,13 @@ fn apply_metadata_at(
             perms |= ACCESS_SYSTEM_SECURITY;
         }
     }
-    let handle = loop {
+    loop {
         let res = match parent_h {
             Some(ph) => root.open_under_handle(ph, leaf_utf16, perms, 0, FILE_OPEN, 0, None),
             None => root.open_relative(rel_utf16, perms, 0, FILE_OPEN, 0),
         };
         match res {
-            Ok((h, _)) => break h,
+            Ok((h, _)) => return Ok((h, (perms & ACCESS_SYSTEM_SECURITY) != 0)),
             Err(status) if matches!(status, STATUS_PRIVILEGE_NOT_HELD | STATUS_ACCESS_DENIED) => {
                 if (perms & ACCESS_SYSTEM_SECURITY) != 0 {
                     if status == STATUS_PRIVILEGE_NOT_HELD {
@@ -4549,7 +4792,25 @@ fn apply_metadata_at(
                 return Err(nt_err("open for metadata", &utf16_to_display(rel_utf16), status));
             }
         }
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_metadata_at(
+    root: &TargetRoot,
+    parent_h: Option<HANDLE>,
+    leaf_utf16: &[u16],
+    rel_utf16: &[u16],
+    inode: &Inode,
+    is_root: bool,
+    prepared_sds: &[Option<PreparedSecurityDescriptor>],
+    features: SupportedFeatures,
+    options: &ApplyOptions,
+    counters: &BlobCounters,
+) -> Result<()> {
+    let want_acls = !options.no_acls && features.security_descriptors;
+    let (handle, has_sys_sec) =
+        open_metadata_handle_at(root, parent_h, leaf_utf16, rel_utf16, want_acls)?;
 
     set_object_id(handle.as_raw(), inode, features, &counters.object_id_failures);
     set_windows_xattrs(
@@ -4567,7 +4828,7 @@ fn apply_metadata_at(
                 handle.as_raw(),
                 rel_utf16,
                 prep,
-                (perms & ACCESS_SYSTEM_SECURITY) != 0,
+                has_sys_sec,
                 options,
                 &counters.sd_degraded,
                 &counters.sd_ignored,
@@ -4653,7 +4914,7 @@ fn apply_basic_info(
 #[allow(clippy::too_many_arguments)]
 fn apply_nondir_metadata(
     root: &TargetRoot,
-    dir_cache: &mut ParentDirCache<'_>,
+    hot_parents: &OnceLock<HotParentDirs>,
     plan: &ApplyPlan,
     metadata: &ImageMetadata,
     prepared_sds: &[Option<PreparedSecurityDescriptor>],
@@ -4666,28 +4927,37 @@ fn apply_nondir_metadata(
         return Ok(());
     };
     let inode = &metadata.inodes[inode_idx];
+    let aliases = &plan.inode_aliases[inode_idx];
     if features.hard_links {
         // Sync secondary aliases' $FILE_NAME directory index entries before primary_pi
         // applies potentially restrictive DACLs; close each handle before the next alias.
-        for &alias_pi in &plan.inode_aliases[inode_idx] {
+        for &alias_pi in aliases {
             if alias_pi == primary_pi {
                 continue;
             }
             let apd = &plan.planned_dentries[alias_pi];
-            let (h, _, _) = dir_cache
-                .open_dentry(apd, FILE_WRITE_ATTRIBUTES, 0, FILE_OPEN, 0, None)
-                .map_err(|status| {
-                    nt_err(
-                        "open hard link for basic info",
-                        &utf16_to_display(&apd.rel_path_utf16),
-                        status,
-                    )
-                })?;
+            let (h, _, _) = open_dentry_via_hot(
+                root,
+                hot_parents,
+                apd,
+                FILE_WRITE_ATTRIBUTES,
+                0,
+                FILE_OPEN,
+                0,
+                None,
+            )
+            .map_err(|status| {
+                nt_err(
+                    "open hard link for basic info",
+                    &utf16_to_display(&apd.rel_path_utf16),
+                    status,
+                )
+            })?;
             apply_basic_info(h.as_raw(), &apd.rel_path_utf16, inode, false, options)?;
             drop(h);
         }
         let pd = &plan.planned_dentries[primary_pi];
-        let parent_h = dir_cache.get_parent(pd.parent_plan_idx)?;
+        let parent_h = lookup_hot_parent(hot_parents, pd.parent_plan_idx);
         apply_metadata_at(
             root,
             parent_h,
@@ -4701,9 +4971,9 @@ fn apply_nondir_metadata(
             counters,
         )?;
     } else {
-        for &alias_pi in &plan.inode_aliases[inode_idx] {
+        for &alias_pi in aliases {
             let apd = &plan.planned_dentries[alias_pi];
-            let parent_h = dir_cache.get_parent(apd.parent_plan_idx)?;
+            let parent_h = lookup_hot_parent(hot_parents, apd.parent_plan_idx);
             apply_metadata_at(
                 root,
                 parent_h,
